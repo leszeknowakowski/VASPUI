@@ -895,16 +895,66 @@ class ChgcarVis(QWidget):
 
     def add_flip_box_widget(self):
         if self.box_widget is None:
-            self.box_widget = self.chg_plotter.add_box_widget(self.box_widget_callback)
+            bounds, transform = self._camera_box_placement()
+            self.box_widget = self.chg_plotter.add_box_widget(
+                self.box_widget_callback, bounds=bounds, factor=1.0
+            )
+            self.box_widget.SetTransform(transform)
+            # PyVista calls the callback before the camera transform is applied.
+            box = vtk.vtkPolyData()
+            self.box_widget.GetPolyData(box)
+            self.box_widget_callback(box)
+            self.chg_plotter.reset_camera_clipping_range()
+            self.chg_plotter.render()
         else:
             QMessageBox.warning(self, "Error", "Box widget already on the screen")
+
+    def _camera_box_placement(self):
+        """Fit a camera-aligned box to 80% of the current renderer viewport."""
+        renderer = self.chg_plotter.renderer
+        camera = renderer.GetActiveCamera()
+        renderer.SetWorldPoint(*camera.GetFocalPoint(), 1.0)
+        renderer.WorldToDisplay()
+        focal_depth = renderer.GetDisplayPoint()[2]
+        origin_x, origin_y = renderer.GetOrigin()
+        width, height = renderer.GetSize()
+        center_x, center_y = origin_x + width / 2, origin_y + height / 2
+
+        def world_point(x, y):
+            renderer.SetDisplayPoint(x, y, focal_depth)
+            renderer.DisplayToWorld()
+            point = np.asarray(renderer.GetWorldPoint())
+            return point[:3] / point[3]
+
+        center = world_point(center_x, center_y)
+        horizontal = world_point(center_x + 0.4 * width, center_y) - center
+        vertical = world_point(center_x, center_y + 0.4 * height) - center
+        half_width, half_height = np.linalg.norm(horizontal), np.linalg.norm(vertical)
+        right, up = horizontal / half_width, vertical / half_height
+        backward = np.cross(right, up)
+
+        if not camera.GetParallelProjection():
+            # Fit the nearest face, which appears largest in perspective. The
+            # depth equals the horizontal width, so half-depth is half-width.
+            scale = camera.GetDistance() / (camera.GetDistance() + half_width)
+            half_width *= scale
+            half_height *= scale
+
+        matrix = vtk.vtkMatrix4x4()
+        for column, direction in enumerate((right, up, backward, center)):
+            for row in range(3):
+                matrix.SetElement(row, column, direction[row])
+        transform = vtk.vtkTransform()
+        transform.SetMatrix(matrix)
+        bounds = (-half_width, half_width, -half_height, half_height, -half_width, half_width)
+        return bounds, transform
 
     def remove_flip_box_widget(self):
         self.chg_plotter.clear_box_widgets()
         self.box_widget = None
 
     def box_widget_callback(self, widget):
-        bounds = widget.bounds
+        bounds = widget.GetBounds()
         self.box_bounds = bounds
 
     def change_charge_density(self, density_type, factor, add_contours=True):
