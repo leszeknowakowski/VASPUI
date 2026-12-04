@@ -1,6 +1,7 @@
 import vtk
 
 from vasp_data import VaspData
+from planes_dialog import PlanesDialog, ScenePlane, miller_plane
 import os
 import sys
 import json
@@ -79,6 +80,8 @@ class ReadNebData:
 
 
 class NebWindow(QMainWindow):
+    planes_changed = QtCore.pyqtSignal()
+
     def __init__(self, parent=None, show=True, directory=None):
         """ Initialize GUI """
         super().__init__()
@@ -102,6 +105,9 @@ class NebWindow(QMainWindow):
         self.original_colors = {}
         self.selected_actors = []
         self.actors = []
+        self.planes = []
+        self.planes_dialog = None
+        self._plane_number = 0
         self.icohp_matrix_viewer_window = None
         self.init_UI()
 
@@ -214,10 +220,10 @@ class NebWindow(QMainWindow):
         self.add_start_end_structures()
         self.add_intermediate_structures()
 
-        for plotter in self.plotters:
-            self.add_plane(38, plotter)
+        self.add_plane(self.plane_slider_widget.value())
 
         self.add_numbers()
+        self.add_modify_menu()
         self.add_lobster_analysis()
 
         # Set main window properties
@@ -249,15 +255,23 @@ class NebWindow(QMainWindow):
         self.icohp_matrix_viewer_window.activateWindow()
 
     def closeEvent(self, event):
+        if self.planes_dialog is not None:
+            self.planes_dialog.close()
         if self.icohp_matrix_viewer_window is not None:
             self.icohp_matrix_viewer_window.close()
         super().closeEvent(event)
 
     def add_slider_widget(self):
+        step_counts = [len(steps) for steps in self.neb.neb_positions]
+        if len(set(step_counts)) > 1:
+            counts = ", ".join(f"{image}: {count}" for image, count in
+                               zip(self.neb.neb_dirs[1:-1], step_counts))
+            print(f"Warning: NEB images have different numbers of geometric steps ({counts}). "
+                  "Each image will remain at its final step when the slider goes beyond it.")
         self.geo_slider = QSlider()
         self.geo_slider.setOrientation(QtCore.Qt.Horizontal)
         self.geo_slider.setMinimum(0)
-        self.geo_slider.setMaximum(len(self.neb.neb_positions[0])-1)
+        self.geo_slider.setMaximum(max(step_counts, default=1) - 1)
         self.geo_slider.setValue(1)
         self.geo_slider.valueChanged.connect(self.update_chart)
         self.geo_slider.valueChanged.connect(self.update_intermediate_structures)
@@ -311,6 +325,13 @@ class NebWindow(QMainWindow):
 
     def end_geometry(self):
         self.geo_slider.setValue(self.geo_slider.maximum())
+
+    def _image_step(self, image_index, values=None):
+        """Use each image's final step after its trajectory ends."""
+        step = min(self.geo_slider.value(), len(self.neb.neb_positions[image_index]) - 1)
+        if values is not None:
+            step = min(step, len(values) - 1)
+        return step
 
     def add_plotters(self):
         self.plotters = []
@@ -485,12 +506,12 @@ class NebWindow(QMainWindow):
         total_mag.append(sum(self.neb.start_stop_magnetizations[0]))
 
         num_middle = int(columns_count / 2 - 2)
-        val = 0 if init else self.geo_slider.value()
-
         for i in range(num_middle):
-            mid_mag = [self.neb.neb_magnetizations[i][val][j] for j in self.indices]
+            steps = self.neb.neb_magnetizations[i]
+            val = self._image_step(i, steps)
+            mid_mag = [steps[val][j] for j in self.indices]
             mags.append(mid_mag)
-            total_mag.append(sum(self.neb.neb_magnetizations[i][val]))
+            total_mag.append(sum(steps[val]))
 
         end_mag = [self.neb.start_stop_magnetizations[1][i] for i in self.indices]
         mags.append(end_mag)
@@ -513,7 +534,6 @@ class NebWindow(QMainWindow):
         self.plane_slider_widget.setValue(38)
         self.plane_slider_widget.valueChanged.connect(self.all_planes_position)
 
-        self.planes_actors = []
         return self.plane_slider_widget
 
 
@@ -606,7 +626,7 @@ class NebWindow(QMainWindow):
         y.append(self.neb.start_stop_energies[0])
         for i in range(len(self.neb.neb_energies)):
             lst = self.neb.neb_energies[i]
-            y.append(lst[self.geo_slider.value()])
+            y.append(lst[self._image_step(i, lst)])
         y.append(self.neb.start_stop_energies[1])
         y = [item for sublist in y for item in (sublist if isinstance(sublist, list) else [sublist])]
         return x, y
@@ -689,46 +709,95 @@ class NebWindow(QMainWindow):
 
         return actor
 
-    def _add_plane(self, source, actor, value, plotter):
-        """renders a plane perpendicular to XY plane at value height"""
-        z = self.neb.data.z
-        colors = vtkNamedColors()
-        colors.SetColor('BkgColor', [26, 51, 77, 255])
+    def add_modify_menu(self):
+        self.modify_menu = self.menuBar().addMenu("Modify")
+        self.planes_action = self.modify_menu.addAction("Planes")
+        self.planes_action.triggered.connect(self.show_planes_dialog)
 
-        source.SetNormal(0.0, 0.0, 1.0)
+    def show_planes_dialog(self):
+        if self.planes_dialog is None:
+            self.planes_dialog = PlanesDialog(self)
+        self.planes_dialog.refresh()
+        self.planes_dialog.show()
+        self.planes_dialog.raise_()
+        self.planes_dialog.activateWindow()
+
+    def _register_plane(self, plane):
+        # A shared actor keeps plane geometry and appearance identical in every image.
+        self.planes.append(plane)
+        for plotter in self.plotters:
+            plotter.AddActor(plane.actor)
+        self._plane_edited()
+        return plane
+
+    def add_plane(self, value):
+        """Create the existing horizontal cut-off plane in all image viewports."""
+        source = vtkPlaneSource()
+        z = self.neb.data.z
         source.SetOrigin(-500, -500, z / 100 * value)
         source.SetPoint1(self.neb.data.x + 500, -500, z / 100 * value)
         source.SetPoint2(-500, self.neb.data.y + 500, z / 100 * value)
         source.Update()
-        plane = source.GetOutput()
-
-        # Create a mapper and actor
         mapper = vtkPolyDataMapper()
-        mapper.SetInputData(plane)
-
+        mapper.SetInputConnection(source.GetOutputPort())
+        actor = vtkActor()
         actor.SetMapper(mapper)
-        actor.GetProperty().SetColor(colors.GetColor3d('White'))
-        actor.GetProperty().SetAmbient(100)
-        #  self.plane_actor_heigher.GetProperty().SetOpacity()
-
-        plotter.AddActor(actor)
-
-        return actor
+        actor.GetProperty().SetColor(1.0, 1.0, 1.0)
+        actor.GetProperty().LightingOff()
+        actor.PickableOff()
+        return self._register_plane(ScenePlane("Cut-off plane", source, actor, kind="cutoff"))
 
     def all_planes_position(self, value):
-        for actor, plotter in zip(self.planes_actors, self.plotters):
-            plotter.RemoveActor(actor)
-        self.planes_actors = []
+        plane = next((p for p in self.planes if p.kind == "cutoff"), None)
+        if plane is not None:
+            self.move_plane(plane, np.array([0., 0., self.neb.data.z / 100 * value
+                                            - plane.source.GetCenter()[2]]))
 
+    def add_miller_plane(self, hkl):
+        number = self._plane_number + 1
+        plane = miller_plane(hkl, self.neb.data.unit_cell_vectors,
+                             f"Plane {number} ({' '.join(str(i) for i in hkl)})")
+        self._plane_number = number
+        return self._register_plane(plane)
+
+    def remove_plane(self, plane):
+        self.planes.remove(plane)
         for plotter in self.plotters:
-            self.add_plane(value, plotter)
-            plotter.GetRenderWindow().Render()
+            plotter.RemoveActor(plane.actor)
+        self._plane_edited()
 
-    def add_plane(self, value, plotter):
-        planeSource = vtkPlaneSource()
-        plane_actor = vtkActor()
-        actor = self._add_plane(planeSource, plane_actor, value, plotter)
-        self.planes_actors.append(actor)
+    def set_plane_visibility(self, plane, visible):
+        plane.actor.SetVisibility(visible)
+        self._plane_edited()
+
+    def set_plane_color(self, plane, color):
+        plane.actor.GetProperty().SetColor(*color)
+        self._plane_edited()
+
+    def set_plane_transparency(self, plane, value):
+        plane.actor.GetProperty().SetOpacity(1.0 - value / 100.0)
+        self._plane_edited()
+
+    def move_plane(self, plane, displacement):
+        plane.move(displacement)
+        if plane.kind == "cutoff" and self.neb.data.z:
+            value = int(round(plane.source.GetCenter()[2] / self.neb.data.z * 100))
+            slider = self.plane_slider_widget
+            blocker = QtCore.QSignalBlocker(slider)
+            slider.setRange(min(slider.minimum(), value), max(slider.maximum(), value))
+            slider.setValue(value)
+            del blocker
+        self._plane_edited()
+
+    def rotate_plane(self, plane, axis, angle):
+        plane.rotate(axis, angle)
+        self._plane_edited()
+
+    def _plane_edited(self):
+        self.planes_changed.emit()
+        for plotter in self.plotters:
+            plotter.ResetCameraClippingRange()
+        self.widget.GetRenderWindow().Render()
 
     def add_bonds(self, coordinates, plotter):
         """
@@ -741,6 +810,7 @@ class NebWindow(QMainWindow):
         bond_threshold = self.bond_threshold
         geometry_slider_value = self.geo_slider.value()
         coord_pairs = []
+        actors = []
 
         # Calculate pairwise distances
         distances = squareform(pdist(coordinates))
@@ -769,15 +839,19 @@ class NebWindow(QMainWindow):
                 actor.GetProperty().SetColor(colors.GetColor3d('Black'))
 
                 plotter.AddActor(actor)
-                #self.structure_plot_widget.bond_actors.append(actor)
+                actors.append(actor)
+        return actors
 
     def add_structure(self, coordinates, plotter, append_actors=False):
+        actors = []
         for idx, coord in enumerate(coordinates):
             color = self.atom_colors[idx]
             actor = self.add_sphere(coord, color, 0.5, plotter)
+            actors.append(actor)
             if append_actors:
                 self.actors.append(actor)
                 self.original_colors[actor] = [x/255 for x in color]
+        return actors
 
     def find_bond_length(self, coord1, coord2):
         A = np.array([coord1[0], coord1[1], coord1[2]])
@@ -795,8 +869,8 @@ class NebWindow(QMainWindow):
         o1 = self.indices[2]
         o2 = self.indices[3]
 
-        for image in coordinates:
-            image_coordinates.append(image[self.geo_slider.value()])
+        for i, image in enumerate(coordinates):
+            image_coordinates.append(image[self._image_step(i)])
         for i in range(0, images-2): # loop for plotters
             coords = image_coordinates[i]
             co18o71 = self.find_bond_length(coords[co1], coords[o1])
@@ -832,35 +906,28 @@ class NebWindow(QMainWindow):
         self.add_bonds(stop_pos, plotter_last)
 
     def add_intermediate_structures(self):
-        images = len(self.neb.neb_dirs)
-        coordinates = self.neb.neb_positions
-        image_coordinates = []
-        for image in coordinates:
-            image_coordinates.append(image[self.geo_slider.value()])
-        for i in range(0, images-2): # loop for plotters
-            plotter = self.plotters[i+1]
-            self.add_structure(image_coordinates[i], plotter)
-            self.add_bonds(image_coordinates[i], plotter)
+        self._intermediate_structure_actors = [[] for _ in self.neb.neb_positions]
+        self._rendered_steps = [None for _ in self.neb.neb_positions]
+        self.update_intermediate_structures()
 
     def update_intermediate_structures(self):
-        images = len(self.neb.neb_dirs)
-        coordinates = self.neb.neb_positions
-        image_coordinates = []
-        for i in range(0, images-2):
+        changed = False
+        for i, steps in enumerate(self.neb.neb_positions):
+            step = self._image_step(i)
+            if self._rendered_steps[i] == step:
+                continue
             plotter = self.plotters[i+1]
-            for actor in list(plotter.GetActors()):
+            # Keep planes and analysis highlights when replacing structure actors.
+            for actor in self._intermediate_structure_actors[i]:
                 plotter.RemoveActor(actor)
+            coords = steps[step]
+            self._intermediate_structure_actors[i] = (
+                self.add_structure(coords, plotter) + self.add_bonds(coords, plotter))
+            self._rendered_steps[i] = step
+            changed = True
+        if changed:
+            self.widget.GetRenderWindow().Render()
 
-        for image in coordinates:
-            image_coordinates.append(image[self.geo_slider.value()])
-        for i in range(0, images-2): # loop for plotters
-            plotter = self.plotters[i+1]
-            self.add_structure(image_coordinates[i], plotter)
-            self.add_bonds(image_coordinates[i], plotter)
-            value = self.plane_slider_widget.value()
-            self.add_plane(value, plotter)
-        for i in range(0, images - 2):  # loop for plotters
-            plotter.GetRenderWindow().Render()
     def set_Eakt_label(self):
         x, y = self.update_energy_data()
         start = y[0]
