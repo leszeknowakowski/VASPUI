@@ -423,9 +423,12 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
     PLOT_LINEWIDTH = 2.2
     SUM_LINEWIDTH = 3.2
+    AVERAGE_LINEWIDTH = 3.2
     SPIN_DOWN_ALPHA = 115
     SUM_SPIN_UP_COLOR = "#808080"
     SUM_SPIN_DOWN_COLOR = "#d3d3d3"
+    AVERAGE_SPIN_UP_COLOR = "#ffb347"
+    AVERAGE_SPIN_DOWN_COLOR = "#ffe0a6"
     PLOT_BACKGROUND = "#11161c"
     AXIS_COLOR = "#dce5ee"
     GRID_COLOR = "#405064"
@@ -507,6 +510,12 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.show_sum_checkbox.setChecked(True)
         self.show_sum_checkbox.setToolTip("Show or hide spin-resolved SUM curves on both plots")
         top_controls.addWidget(self.show_sum_checkbox)
+
+        self.show_average_checkbox = QtWidgets.QCheckBox("Show average")
+        self.show_average_checkbox.setToolTip(
+            "Average all plotted interactions once each, separately for spin up and spin down"
+        )
+        top_controls.addWidget(self.show_average_checkbox)
 
         self.clear_selection_button = QtWidgets.QPushButton("Clear selection")
         self.clear_selection_button.setToolTip("Clear checkbox selections across all bonds")
@@ -626,6 +635,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.color_combo.currentIndexChanged.connect(self.redraw_active_plots)
         self.plot_button.clicked.connect(self.add_selected_to_plots)
         self.show_sum_checkbox.toggled.connect(self.redraw_active_plots)
+        self.show_average_checkbox.toggled.connect(self.redraw_active_plots)
         self.highlight_bonds_checkbox.toggled.connect(self.refresh_structure_highlights)
         self.clear_selection_button.clicked.connect(self.clear_selection)
         self.clear_button.clicked.connect(self.clear_plots)
@@ -954,6 +964,26 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     down_color=self.SUM_SPIN_DOWN_COLOR,
                     linewidth=self.SUM_LINEWIDTH,
                 )
+
+        if self.show_average_checkbox.isChecked():
+            totals, counts = {}, {}
+            for entry in valid_entries:
+                for spin, values in self.dataset.interaction_curves(
+                    entry.bond_key, entry.interaction_key
+                ).items():
+                    if spin not in totals:
+                        totals[spin] = np.array(values, dtype=float, copy=True)
+                        counts[spin] = 1
+                    else:
+                        totals[spin] += values
+                        counts[spin] += 1
+            self._plot_interaction(
+                {spin: values / counts[spin] for spin, values in totals.items()},
+                "Average of plotted interactions",
+                self.AVERAGE_SPIN_UP_COLOR,
+                down_color=self.AVERAGE_SPIN_DOWN_COLOR,
+                linewidth=self.AVERAGE_LINEWIDTH,
+            )
 
         self.update_bounded_plot_y_range()
         self.refresh_structure_highlights()
