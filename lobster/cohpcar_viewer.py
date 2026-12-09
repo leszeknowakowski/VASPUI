@@ -5,6 +5,7 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from html import escape
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -256,6 +257,46 @@ class CohpcarDataset:
 
         return self.orb_res_cohp[bond_key][interaction_key]["COHP"]
 
+    def bond_points(self, bond_key, coordinates, lattice=None):
+        """Locate a bond in the current geometry, including its periodic image."""
+        bond = self.cohp_data.get(bond_key, {})
+        sites = bond.get("sites")
+        if sites is None or len(sites) != 2:
+            return None
+        if any(index < 0 or index >= len(coordinates) for index in sites):
+            return None
+        points = np.array([coordinates[index] for index in sites], dtype=float)
+        if not np.isfinite(points).all():
+            return None
+        if lattice is None:
+            return points
+
+        lattice = np.asarray(lattice, dtype=float)
+        if lattice.shape != (3, 3) or not np.isfinite(lattice).all():
+            return points
+        length = bond.get("length")
+        companion = getattr(self, "icohp_data", {}).get(bond_key, {})
+        translation = companion.get("translation")
+        if translation is not None and length is not None and np.isclose(
+            companion.get("length", -1), length, atol=1e-4, rtol=0
+        ):
+            translation = np.asarray(translation, dtype=float)
+            if translation.shape == (3,):
+                points[1] += translation @ lattice
+                return points
+
+        # Older COHPCAR headers omit cell translations. Prefer the image whose
+        # distance matches the reported bond length; keep the in-cell bond on ties.
+        if length is not None and not np.isclose(np.linalg.det(lattice), 0):
+            delta = points[1] - points[0]
+            center = -np.rint(np.linalg.solve(lattice.T, delta)).astype(int)
+            translations = np.array(list(product((-1, 0, 1), repeat=3))) + center
+            shifts = translations @ lattice
+            errors = np.abs(np.linalg.norm(delta + shifts, axis=1) - length)
+            order = np.lexsort((np.linalg.norm(shifts, axis=1), np.round(errors, 6)))
+            points[1] += shifts[order[0]]
+        return points
+
     def interaction_sites(self, bond_key, interaction_key):
         """Read atom/orbital identities from the original COHPCAR header labels."""
         metadata = self._metadata_for_bond(bond_key)
@@ -396,8 +437,15 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         parent=None,
         selected_bond_key=None,
         selected_interactions=None,
+        structure_viewer=None,
+        structure_control=None,
     ):
         super().__init__(parent)
+        self.structure_viewer = structure_viewer or getattr(parent, "structure_plot_interactor_widget", None)
+        self.structure_control = structure_control or getattr(parent, "structure_plot_control_tab", None)
+        self.structure_highlight_actors = []
+        self._highlight_plotter = None
+        self._highlight_active = True
         self.dataset = dataset
         self.default_dir = Path(default_dir or Path.cwd())
         self.selected_bond_key = selected_bond_key
@@ -416,6 +464,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self._setup_controls()
         self._setup_plot()
         self._connect_signals()
+        self._connect_structure_signals()
 
         if self.dataset is not None:
             self._populate_bonds()
@@ -454,6 +503,11 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.plot_button.setToolTip("Add checked interactions across all bonds and their spin-resolved sum")
         top_controls.addWidget(self.plot_button)
 
+        self.show_sum_checkbox = QtWidgets.QCheckBox("Show SUM plots")
+        self.show_sum_checkbox.setChecked(True)
+        self.show_sum_checkbox.setToolTip("Show or hide spin-resolved SUM curves on both plots")
+        top_controls.addWidget(self.show_sum_checkbox)
+
         self.clear_selection_button = QtWidgets.QPushButton("Clear selection")
         self.clear_selection_button.setToolTip("Clear checkbox selections across all bonds")
         top_controls.addWidget(self.clear_selection_button)
@@ -483,6 +537,13 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         left_panel.setObjectName("cohpcarSidePanel")
         left_layout = QtWidgets.QVBoxLayout(left_panel)
         left_layout.addWidget(QtWidgets.QLabel("Interactions"))
+        self.highlight_bonds_checkbox = QtWidgets.QCheckBox("Highlight bonds in 3D")
+        self.highlight_bonds_checkbox.setChecked(True)
+        self.highlight_bonds_checkbox.setEnabled(self.structure_viewer is not None)
+        self.highlight_bonds_checkbox.setToolTip(
+            "Show plotted bonds and their atoms in blue with larger radii in the 3D view"
+        )
+        left_layout.addWidget(self.highlight_bonds_checkbox)
         left_layout.addWidget(interaction_scroll)
         self.export_pdf_button = QtWidgets.QPushButton("Export PDF")
         self.export_pdf_button.setToolTip("Export the bounded plot, including curves and legend")
@@ -564,6 +625,8 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.bond_combo.currentIndexChanged.connect(self._bond_changed)
         self.color_combo.currentIndexChanged.connect(self.redraw_active_plots)
         self.plot_button.clicked.connect(self.add_selected_to_plots)
+        self.show_sum_checkbox.toggled.connect(self.redraw_active_plots)
+        self.highlight_bonds_checkbox.toggled.connect(self.refresh_structure_highlights)
         self.clear_selection_button.clicked.connect(self.clear_selection)
         self.clear_button.clicked.connect(self.clear_plots)
         self.export_pdf_button.clicked.connect(lambda: self.export_to_pdf())
@@ -849,10 +912,12 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self._reset_plot_overlays()
 
         if self.dataset is None:
+            self.refresh_structure_highlights()
             self.info_label.setText("No COHPCAR data loaded")
             return
 
         if not self.plot_entries:
+            self.refresh_structure_highlights()
             return
 
         valid_entries = []
@@ -869,27 +934,156 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         for index, entry in enumerate(valid_entries):
             self._plot_entry(entry, colors[index])
 
-        for selection in self.selection_sums:
-            curves = {}
-            for entry in selection:
-                if entry not in valid_entries:
-                    continue
-                for spin, values in self.dataset.interaction_curves(
-                    entry.bond_key, entry.interaction_key
-                ).items():
-                    if spin not in curves:
-                        curves[spin] = np.array(values, dtype=float, copy=True)
-                    else:
-                        curves[spin] += values
-            self._plot_interaction(
-                curves,
-                self.dataset.selection_label(selection),
-                self.SUM_SPIN_UP_COLOR,
-                down_color=self.SUM_SPIN_DOWN_COLOR,
-                linewidth=self.SUM_LINEWIDTH,
-            )
+        if self.show_sum_checkbox.isChecked():
+            for selection in self.selection_sums:
+                curves = {}
+                for entry in selection:
+                    if entry not in valid_entries:
+                        continue
+                    for spin, values in self.dataset.interaction_curves(
+                        entry.bond_key, entry.interaction_key
+                    ).items():
+                        if spin not in curves:
+                            curves[spin] = np.array(values, dtype=float, copy=True)
+                        else:
+                            curves[spin] += values
+                self._plot_interaction(
+                    curves,
+                    self.dataset.selection_label(selection),
+                    self.SUM_SPIN_UP_COLOR,
+                    down_color=self.SUM_SPIN_DOWN_COLOR,
+                    linewidth=self.SUM_LINEWIDTH,
+                )
 
         self.update_bounded_plot_y_range()
+        self.refresh_structure_highlights()
+
+    def _connect_structure_signals(self):
+        control = self.structure_control
+        geometry_signal = getattr(control, "geometry_status_changed", None)
+        if geometry_signal is not None:
+            geometry_signal.connect(self.refresh_structure_highlights)
+        for name in ("geometry_slider", "sphere_radius_slider", "bond_cylinder_radius_spinbox"):
+            widget = getattr(control, name, None)
+            if widget is not None:
+                widget.valueChanged.connect(self.refresh_structure_highlights)
+
+    def refresh_structure_highlights(self, *_args):
+        previous_plotter = self._highlight_plotter
+        self._clear_structure_highlights(render=False)
+        viewer = self.structure_viewer
+        if (
+            viewer is None or self.dataset is None or not self._highlight_active
+            or not self.highlight_bonds_checkbox.isChecked() or not self.plot_entries
+        ):
+            if previous_plotter is not None:
+                previous_plotter.render()
+            return
+
+        data = viewer.data
+        coordinates = getattr(data, "outcar_coordinates", None)
+        if coordinates is not None and len(coordinates):
+            slider = getattr(self.structure_control, "geometry_slider", None)
+            index = slider.value() if slider is not None else 0
+            coordinates = coordinates[max(0, min(index, len(coordinates) - 1))]
+        else:
+            coordinates = getattr(data, "coordinates", getattr(data, "init_coordinates", None))
+        if coordinates is None:
+            if previous_plotter is not None:
+                previous_plotter.render()
+            return
+        lattice = getattr(data, "unit_cell_vectors", None)
+        if callable(lattice):
+            lattice = lattice()
+        if lattice is None and getattr(data, "poscar", None) is not None:
+            lattice = data.poscar.unit_cell_vectors()
+
+        atom_radius = max(float(getattr(
+            self.structure_control, "sphere_radius", getattr(viewer, "sphere_radius", 0.5)
+        )) * 1.45, 0.2)
+        bond_radius = max(float(getattr(self.structure_control, "bond_cylinder_radius", 0.12)) * 1.6, 0.18)
+        atom_points, bonds = {}, {}
+        for bond_key in dict.fromkeys(entry.bond_key for entry in self.plot_entries):
+            points = self.dataset.bond_points(bond_key, coordinates, lattice)
+            if points is None:
+                continue
+            keys = tuple(tuple(np.round(point, 8)) for point in points)
+            atom_points.update(zip(keys, points))
+            if keys[0] != keys[1]:
+                bonds[tuple(sorted(keys))] = points
+        self.structure_highlight_actors = [
+            self._create_highlight_sphere(point, atom_radius) for point in atom_points.values()
+        ] + [
+            self._create_highlight_bond(*points, bond_radius) for points in bonds.values()
+        ]
+        self._highlight_plotter = viewer.plotter
+        for actor in self.structure_highlight_actors:
+            viewer.plotter.renderer.AddActor(actor)
+        viewer.plotter.render()
+
+    @staticmethod
+    def _highlight_actor(source):
+        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
+
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputConnection(source.GetOutputPort())
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        actor.PickableOff()
+        prop = actor.GetProperty()
+        prop.SetColor(0.0, 0.0, 1.0)
+        prop.SetSpecular(0.33)
+        prop.SetSpecularPower(14)
+        prop.SetAmbient(0.37)
+        prop.SetDiffuse(0.64)
+        prop.SetInterpolationToPhong()
+        return actor
+
+    @classmethod
+    def _create_highlight_sphere(cls, point, radius):
+        from vtkmodules.vtkFiltersSources import vtkSphereSource
+
+        sphere = vtkSphereSource()
+        sphere.SetCenter(*point)
+        sphere.SetRadius(radius)
+        sphere.SetThetaResolution(32)
+        sphere.SetPhiResolution(32)
+        return cls._highlight_actor(sphere)
+
+    @classmethod
+    def _create_highlight_bond(cls, point1, point2, radius):
+        from vtkmodules.vtkFiltersCore import vtkTubeFilter
+        from vtkmodules.vtkFiltersSources import vtkLineSource
+
+        line = vtkLineSource()
+        line.SetPoint1(*point1)
+        line.SetPoint2(*point2)
+        tube = vtkTubeFilter()
+        tube.SetInputConnection(line.GetOutputPort())
+        tube.SetRadius(radius)
+        tube.SetNumberOfSides(24)
+        tube.CappingOn()
+        return cls._highlight_actor(tube)
+
+    def _clear_structure_highlights(self, render=True):
+        plotter = self._highlight_plotter
+        if plotter is not None:
+            for actor in self.structure_highlight_actors:
+                plotter.renderer.RemoveActor(actor)
+            if render:
+                plotter.render()
+        self.structure_highlight_actors = []
+        self._highlight_plotter = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._highlight_active = True
+        self.refresh_structure_highlights()
+
+    def closeEvent(self, event):
+        self._highlight_active = False
+        self._clear_structure_highlights()
+        super().closeEvent(event)
 
     def _plot_entry(self, entry, color):
         curves = self.dataset.interaction_curves(
@@ -1186,12 +1380,16 @@ def open_cohpcar_window(
     parent=None,
     selected_bond_key=None,
     selected_interactions=None,
+    structure_viewer=None,
+    structure_control=None,
 ):
     window = CohpcarPlotWindow(
         default_dir=default_dir,
         parent=parent,
         selected_bond_key=selected_bond_key,
         selected_interactions=selected_interactions,
+        structure_viewer=structure_viewer,
+        structure_control=structure_control,
     )
     filename = get_initial_cohpcar_filename(default_dir)
 

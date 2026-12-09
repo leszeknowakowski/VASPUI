@@ -1416,6 +1416,12 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
 
         window = open_cohpcar_window(
             default_dir=self.default_dir,
+            parent=self,
+            structure_viewer=self._structure_viewer(),
+            structure_control=(
+                getattr(self.main_window, "structure_plot_control_tab", None)
+                if self.main_window is not None else self.standalone_structure_control
+            ),
             selected_bond_key=str(bond_key),
             selected_interactions=[interaction_key],
         )

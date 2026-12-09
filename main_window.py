@@ -323,7 +323,7 @@ class MainWindow(QMainWindow):
     def open_cohpcar_viewer(self):
         from lobster.cohpcar_viewer import open_cohpcar_window
 
-        self.cohpcar_viewer_window = open_cohpcar_window(default_dir=self.dir)
+        self.cohpcar_viewer_window = open_cohpcar_window(default_dir=self.dir, parent=self)
         self.cohpcar_viewer_window.show()
         self.cohpcar_viewer_window.raise_()
         self.cohpcar_viewer_window.activateWindow()
