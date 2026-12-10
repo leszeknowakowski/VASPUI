@@ -100,7 +100,7 @@ class NebIcohpDataset:
 
     def matrices(self, bond_index):
         """Use identical orbital order and dimensions for every image and spin."""
-        entries, orbitals_1, orbitals_2 = [], [], []
+        entries = []
         for image_index in range(len(self.images)):
             bond = self.image_bond(image_index, bond_index)
             if bond is None or not bond[1].get("orbitals"):
@@ -111,6 +111,33 @@ class NebIcohpDataset:
             if bond[3]:
                 up, down, left, right = up.T, down.T, right, left
             entries.append((up, down, left, right))
+        return self._align_entries(entries)
+
+    def combined_matrices(self, bond_indices, mode="SUM"):
+        entries = []
+        for image_index in range(len(self.images)):
+            bonds = []
+            for bond_index in bond_indices:
+                bond = self.image_bond(image_index, bond_index)
+                if bond is None or not bond[1].get("orbitals"):
+                    continue
+                data = bond[1]
+                if bond[3]:
+                    data = dict(data, orbitals={
+                        "-".join(reversed(key.split("-", 1))): value
+                        for key, value in data["orbitals"].items()
+                    })
+                bonds.append(data)
+            entries.append(OrbitalMatrixBuilder.combine(bonds, mode) if bonds else None)
+        return self._align_entries(entries)
+
+    @staticmethod
+    def _align_entries(entries):
+        orbitals_1, orbitals_2 = [], []
+        for entry in entries:
+            if entry is None:
+                continue
+            _, _, left, right = entry
             orbitals_1.extend(orbital for orbital in left if orbital not in orbitals_1)
             orbitals_2.extend(orbital for orbital in right if orbital not in orbitals_2)
         aligned = []
@@ -236,6 +263,7 @@ class NebIcohpMatrixViewer(IcohpMatrixViewer):
         self.colorbar_graphics.setFixedWidth(110)
         layout.addWidget(self.colorbar_graphics)
         self.main_layout.insertWidget(1, plot_area)
+        self.matrix_content_widget = plot_area
         if self.main_window is None:
             self.main_layout.addWidget(self.info_label)
         self.matrix_plots = NebSpinMatrixPlots(self.graphics, self.comparison.images,
@@ -295,26 +323,52 @@ class NebIcohpMatrixViewer(IcohpMatrixViewer):
     def _rebuild_comparison(self):
         previous = (self.comparison.bond_keys[self.current_bond_index]
                     if self.comparison.bond_count() else None)
+        selected = [self.comparison.bond_keys[index] for index in self.selected_bond_indices]
         self.comparison.rebuild_bonds()
         self.current_bond_index = (self.comparison.bond_keys.index(previous)
                                    if previous in self.comparison.bond_keys else 0)
+        indices = [self.comparison.bond_keys.index(key) for key in selected
+                   if key in self.comparison.bond_keys]
+        if selected and not indices and self.comparison.bond_count():
+            indices = [self.current_bond_index]
+        if previous is None and self.comparison.bond_count():
+            indices = [0]
+        self._populate_interaction_list(indices)
         self._sync_level_inputs()
         self.update_plot()
 
     def update_plot(self):
         self._updating_plots = True
         try:
-            if self.comparison.bond_count():
-                matrices, left, right = self.comparison.matrices(self.current_bond_index)
+            self._ensure_interaction_list()
+            self._selection_color_levels = None
+            selected = self.selected_bond_indices
+            if len(selected) == 1:
+                matrices, left, right = self.comparison.matrices(selected[0])
+            elif selected:
+                matrices, left, right = self.comparison.combined_matrices(
+                    selected, self.combination_combo.currentText())
+                vmax = max((SpinMatrixPlots._abs_max(matrix)
+                            for entry in matrices if entry is not None for matrix in entry), default=0.) or 1.
+                self._selection_color_levels = (-vmax, vmax)
             else:
                 matrices, left, right = [None] * len(self.comparison.images), [], []
             messages, details = [], []
             for index, image in enumerate(self.comparison.images):
-                bond = (self.comparison.image_bond(index, self.current_bond_index)
-                        if self.comparison.bond_count() else None)
-                message = image.error or ("No orbital-resolved data" if bond else "Bond absent in this image")
+                bonds = [bond for bond_index in selected
+                         if (bond := self.comparison.image_bond(index, bond_index)) is not None]
+                bond = bonds[0] if bonds else None
+                message = ("Select one or more interactions" if not selected else
+                           image.error or ("No orbital-resolved data" if bonds else "Bond absent in this image"))
                 messages.append(message)
-                if bond:
+                if len(selected) > 1 and bonds:
+                    total = self._combined_total_icohp([bond[:3] for bond in bonds])
+                    details.append(
+                        f"Image {image.name}: {len(bonds)}/{len(selected)} selected interactions present; "
+                        f"Total ICOHP up/down: {self._format_spin_icohp(total, Spin.up)} / "
+                        f"{self._format_spin_icohp(total, Spin.down)}"
+                        + (f"; {message}" if matrices[index] is None else ""))
+                elif bond:
                     _, data, metadata, _ = bond
                     details.append(f"Image {image.name}: {metadata['atom_pair']}, "
                                    f"{data['length']:.4f} Å; ICOHP up/down: "
@@ -328,32 +382,34 @@ class NebIcohpMatrixViewer(IcohpMatrixViewer):
                                             self._current_color_levels(), messages)
             self.info_label.setText("<br>".join(escape(text) for text in details)
                                     or "No numbered NEB image directories found")
-            if self.comparison.bond_count():
-                _, _, metadata = self.comparison.get_bond(self.current_bond_index)
+            if len(selected) > 1:
                 self.info_label.setText(
-                    f"Bond {self.current_bond_index + 1}/{self.comparison.bond_count()} "
+                    f"{self.combination_combo.currentText()} of {len(selected)} interactions<br>"
+                    + self.info_label.text())
+            elif selected:
+                _, _, metadata = self.comparison.get_bond(selected[0])
+                self.info_label.setText(
+                    f"Bond {selected[0] + 1}/{self.comparison.bond_count()} "
                     f"(translation {metadata['translation']})<br>" + self.info_label.text())
-            self.previous_button.setEnabled(self.current_bond_index > 0)
-            self.next_button.setEnabled(self.current_bond_index < self.comparison.bond_count() - 1)
+            self._update_navigation_buttons()
             self.refresh_structure_highlight()
+            if self.manual_color_levels is None:
+                self._sync_level_inputs()
         finally:
             self._updating_plots = False
 
     def open_cohpcar_for_interaction(self, image_index, interaction_key):
-        bond = self.comparison.image_bond(image_index, self.current_bond_index)
-        if bond is None:
-            return
-        if bond[3]:
-            interaction_key = "-".join(reversed(interaction_key.split("-", 1)))
-        from lobster.cohpcar_viewer import open_cohpcar_window
-
-        window = open_cohpcar_window(
-            default_dir=Path(self.comparison.images[image_index].dataset.filename).parent,
-            selected_bond_key=str(bond[0]), selected_interactions=[interaction_key])
-        self.cohpcar_plot_windows.append(window)
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        interactions = []
+        for index in self.selected_bond_indices:
+            bond = self.comparison.image_bond(image_index, index)
+            if bond is None:
+                continue
+            key = "-".join(reversed(interaction_key.split("-", 1))) if bond[3] else interaction_key
+            if key in (bond[1].get("orbitals") or {}):
+                interactions.append((str(bond[0]), key))
+        if interactions:
+            self._open_cohpcar_interactions(
+                interactions, Path(self.comparison.images[image_index].dataset.filename).parent)
 
     def _clear_structure_highlight(self, render=True):
         for renderer, actors in self.image_highlights:
@@ -368,17 +424,10 @@ class NebIcohpMatrixViewer(IcohpMatrixViewer):
         if self.neb_window is None or not self._highlight_active:
             return
         window = self.neb_window
-        if not self.comparison.bond_count():
+        if not self.selected_bond_indices:
             window.widget.GetRenderWindow().Render()
             return
         for index, image in enumerate(self.comparison.images):
-            bond = self.comparison.image_bond(index, self.current_bond_index)
-            if bond is None:
-                continue
-            data = window.neb.image_data[image.name]
-            indexes = self._bond_atom_indexes(bond[2], data)
-            if indexes is None:
-                continue
             if index == 0:
                 coords = window.neb.start_stop_positions[0]
             elif index == len(self.comparison.images) - 1:
@@ -386,13 +435,22 @@ class NebIcohpMatrixViewer(IcohpMatrixViewer):
             else:
                 steps = window.neb.neb_positions[index - 1]
                 coords = steps[min(window.geo_slider.value(), len(steps) - 1)]
-            point1, point2 = np.asarray(coords)[list(indexes)]
-            point2 = point2 + self._translation_vector(bond[2], data)
-            actors = [self._create_highlight_sphere(point1, 0.725),
-                      self._create_highlight_sphere(point2, 0.725),
-                      self._create_highlight_bond(point1, point2)]
+            data = window.neb.image_data[image.name]
+            pairs = []
+            for bond_index in self.selected_bond_indices:
+                bond = self.comparison.image_bond(index, bond_index)
+                if bond is None:
+                    continue
+                indexes = self._bond_atom_indexes(bond[2], data)
+                if indexes is None or any(atom >= len(coords) for atom in indexes):
+                    continue
+                point1, point2 = np.asarray(coords)[list(indexes)]
+                point2 = point2 + self._translation_vector(bond[2], data)
+                pairs.append((point1, point2))
+            actors = self._structure_highlight_actors_for_pairs(pairs, 0.725)
             renderer = window.plotters[index]
             for actor in actors:
                 renderer.AddActor(actor)
-            self.image_highlights.append((renderer, actors))
+            if actors:
+                self.image_highlights.append((renderer, actors))
         window.widget.GetRenderWindow().Render()

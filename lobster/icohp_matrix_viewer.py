@@ -217,7 +217,7 @@ class OrbitalMatrixBuilder:
 
     @staticmethod
     def build(bond_data, spin):
-        orbitals_dict = bond_data["orbitals"]
+        orbitals_dict = bond_data.get("orbitals") or {}
 
         orbitals_1 = []
         orbitals_2 = []
@@ -250,6 +250,37 @@ class OrbitalMatrixBuilder:
             matrix[row, column] = orbital_data["icohp"].get(spin, 0.0)
 
         return matrix, orbitals_1, orbitals_2
+
+    @staticmethod
+    def combine(bonds, mode="SUM"):
+        """Align orbital pairs and combine available values independently per spin."""
+        if mode not in ("SUM", "AVERAGE"):
+            raise ValueError(f"Unknown matrix combination: {mode}")
+        left, right, entries = [], [], []
+        for bond in bonds:
+            for key, orbital in (bond.get("orbitals") or {}).items():
+                orbital_1, orbital_2 = OrbitalMatrixBuilder._split_orbital_key(key)
+                if orbital_1 not in left:
+                    left.append(orbital_1)
+                if orbital_2 not in right:
+                    right.append(orbital_2)
+                entries.append((orbital_1, orbital_2, orbital.get("icohp", {})))
+        matrices = []
+        for spin in (Spin.up, Spin.down):
+            totals = np.zeros((len(left), len(right)))
+            counts = np.zeros_like(totals, dtype=int)
+            for orbital_1, orbital_2, values in entries:
+                value = values.get(spin)
+                if value is not None and np.isfinite(value):
+                    row, column = left.index(orbital_1), right.index(orbital_2)
+                    totals[row, column] += value
+                    counts[row, column] += 1
+            matrix = np.full_like(totals, np.nan)
+            present = counts > 0
+            matrix[present] = (totals[present] / counts[present]
+                               if mode == "AVERAGE" else totals[present])
+            matrices.append(matrix)
+        return *matrices, left, right
 
     @staticmethod
     def _split_orbital_key(orbital_key):
@@ -442,10 +473,8 @@ class SpinMatrixPlots:
 
     @staticmethod
     def _abs_max(matrix):
-        if matrix.size == 0:
-            return 0.0
-
-        return float(np.abs(matrix).max())
+        values = np.abs(matrix[np.isfinite(matrix)])
+        return float(values.max()) if values.size else 0.0
 
     @staticmethod
     def _default_colormap():
@@ -671,8 +700,14 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         self.default_dir = Path(default_dir or getattr(owner, "dir", Path.cwd()))
         self.matrix_builder = OrbitalMatrixBuilder()
         self.current_bond_index = 0
+        self.selected_bond_indices = []
+        self.interaction_boxes = []
+        self._interaction_dataset = None
+        self._updating_interaction_selection = False
+        self._selection_color_levels = None
         self.manual_color_levels = self._normalize_levels(levels)
         self.structure_highlight_actors = []
+        self._structure_highlight_active = True
         self.show_structure = self._resolve_show_structure(show_structure)
         self.standalone_structure_viewer = None
         self.standalone_structure_control = None
@@ -687,6 +722,7 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         self._setup_menus()
         self._setup_controls()
         self._setup_graphics()
+        self._setup_interaction_list()
         self._connect_signals()
         self._connect_structure_signals()
         self.cohpcar_plot_windows = []
@@ -695,6 +731,8 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._structure_highlight_active = True
+        self.refresh_structure_highlight()
         QtCore.QTimer.singleShot(0, self.matrix_plots.view_all)
 
     def _setup_window(self):
@@ -790,11 +828,99 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
             self.plot_label_splitter.setStretchFactor(1, 0)
             self.plot_label_splitter.setSizes([820, 60])
             self.main_layout.insertWidget(1, self.plot_label_splitter)
+            self.matrix_content_widget = self.plot_label_splitter
         else:
             self.main_layout.insertWidget(1, plot_area)
+            self.matrix_content_widget = plot_area
 
         self.matrix_plots = SpinMatrixPlots(self.graphics)
         self._load_standalone_structure()
+
+    def _setup_interaction_list(self):
+        panel = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.addWidget(QtWidgets.QLabel("Interactions"))
+        layout.addWidget(QtWidgets.QLabel("Check bonds to display their orbital matrices"))
+        self.combination_combo = QtWidgets.QComboBox()
+        self.combination_combo.addItems(["SUM", "AVERAGE"])
+        self.combination_combo.setEnabled(False)
+        self.combination_combo.setToolTip(
+            "Combine checked bonds separately for each spin. Average each orbital pair "
+            "over the bonds that contain it; missing values remain blank."
+        )
+        layout.addWidget(self.combination_combo)
+        self.interaction_layout = QtWidgets.QVBoxLayout()
+        self.interaction_layout.setAlignment(QtCore.Qt.AlignTop)
+        contents = QtWidgets.QWidget()
+        contents.setLayout(self.interaction_layout)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(contents)
+        self.interaction_scroll = scroll
+        layout.addWidget(scroll)
+        panel.setMinimumWidth(250)
+        self.interaction_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.main_layout.removeWidget(self.matrix_content_widget)
+        self.interaction_splitter.addWidget(panel)
+        self.interaction_splitter.addWidget(self.matrix_content_widget)
+        self.interaction_splitter.setStretchFactor(0, 0)
+        self.interaction_splitter.setStretchFactor(1, 1)
+        self.interaction_splitter.setSizes([320, 1480])
+        self.main_layout.insertWidget(1, self.interaction_splitter, 1)
+
+    def _ensure_interaction_list(self):
+        if self._interaction_dataset is not self.dataset:
+            self._populate_interaction_list()
+
+    def _populate_interaction_list(self, selected_indices=None):
+        self._updating_interaction_selection = True
+        while self.interaction_layout.count():
+            widget = self.interaction_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.interaction_boxes = []
+        count = self.dataset.bond_count() if self.dataset is not None else 0
+        self.current_bond_index = max(0, min(self.current_bond_index, count - 1))
+        if selected_indices is None:
+            selected_indices = [self.current_bond_index] if count else []
+        self.selected_bond_indices = sorted({index for index in selected_indices if 0 <= index < count})
+        if self.selected_bond_indices and self.current_bond_index not in self.selected_bond_indices:
+            self.current_bond_index = self.selected_bond_indices[-1]
+        for index in range(count):
+            key, data, metadata = self.dataset.get_bond(index)
+            length = data.get("length")
+            label = f"Bond {key}: {metadata.get('atom_pair', key)}"
+            if length is not None:
+                label += f" ({length:.4f} Å)"
+            translation = tuple(metadata.get("translation", (0, 0, 0)))
+            if any(translation):
+                label += f" [{', '.join(map(str, translation))}]"
+            box = QtWidgets.QCheckBox(label)
+            box.setToolTip(label)
+            box.setChecked(index in self.selected_bond_indices)
+            box.toggled.connect(
+                lambda checked, index=index: self._interaction_selection_changed(index, checked)
+            )
+            self.interaction_layout.addWidget(box)
+            self.interaction_boxes.append(box)
+        self._interaction_dataset = self.dataset
+        self.combination_combo.setEnabled(len(self.selected_bond_indices) > 1)
+        self._updating_interaction_selection = False
+
+    def _interaction_selection_changed(self, index, checked):
+        if self._updating_interaction_selection:
+            return
+        selected = set(self.selected_bond_indices)
+        if checked:
+            selected.add(index)
+            self.current_bond_index = index
+        else:
+            selected.discard(index)
+            if index == self.current_bond_index and selected:
+                self.current_bond_index = max(selected)
+        self.selected_bond_indices = sorted(selected)
+        self.combination_combo.setEnabled(len(selected) > 1)
+        self.update_plot()
 
     def _connect_signals(self):
         self.open_file_action.triggered.connect(self.open_file)
@@ -808,6 +934,7 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         self.auto_levels_button.clicked.connect(self.reset_color_levels)
         self.previous_button.clicked.connect(self.previous_bond)
         self.next_button.clicked.connect(self.next_bond)
+        self.combination_combo.currentIndexChanged.connect(lambda _index: self.update_plot())
         self.matrix_plots.set_interaction_double_click_callback(
             self.open_cohpcar_for_interaction
         )
@@ -1026,52 +1153,71 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         self._set_bond_index(self.current_bond_index + 1)
 
     def _set_bond_index(self, index):
-        if self.dataset is None:
+        if self.dataset is None or not self.dataset.bond_count():
             return
 
         self.current_bond_index = max(
             0,
             min(index, self.dataset.bond_count() - 1),
         )
+        self._updating_interaction_selection = True
+        self.selected_bond_indices = [self.current_bond_index]
+        for box_index, box in enumerate(self.interaction_boxes):
+            box.setChecked(box_index == self.current_bond_index)
+        self._updating_interaction_selection = False
+        self.combination_combo.setEnabled(False)
+        if self.interaction_boxes:
+            self.interaction_scroll.ensureWidgetVisible(self.interaction_boxes[self.current_bond_index])
         self.update_plot()
 
     def update_plot(self):
-        if self.dataset is None:
-            self.matrix_plots.show_empty()
+        self._ensure_interaction_list()
+        self._selection_color_levels = None
+        if self.dataset is None or not self.selected_bond_indices:
+            message = "Select one or more interactions" if self.dataset is not None else "No ICOHPLIST data loaded"
+            self.matrix_plots.show_empty(message)
             self.matrix_plots.colorbar.setLevels(self._current_color_levels())
             self._clear_structure_highlight()
-            self._update_empty_info_label()
+            if self.dataset is None:
+                self._update_empty_info_label()
+            else:
+                self.info_label.setText(message)
             self._update_navigation_buttons()
             return
 
-        _, bond_data, bond_metadata = self.dataset.get_bond(
-            self.current_bond_index
-        )
+        bonds = [self.dataset.get_bond(index) for index in self.selected_bond_indices]
+        if len(bonds) == 1:
+            _, bond_data, bond_metadata = bonds[0]
+            matrix_up, orbitals_1, orbitals_2 = self.matrix_builder.build(bond_data, Spin.up)
+            matrix_down, _, _ = self.matrix_builder.build(bond_data, Spin.down)
+            self._update_info_label(bond_data, bond_metadata)
+        else:
+            matrix_up, matrix_down, orbitals_1, orbitals_2 = self.matrix_builder.combine(
+                [data for _, data, _ in bonds], self.combination_combo.currentText()
+            )
+            self._selection_color_levels = SpinMatrixPlots._symmetric_levels(matrix_up, matrix_down)
+            self._update_combined_info_label(bonds)
 
-        matrix_up, orbitals_1, orbitals_2 = self.matrix_builder.build(
-            bond_data,
-            Spin.up,
-        )
-        matrix_down, _, _ = self.matrix_builder.build(
-            bond_data,
-            Spin.down,
-        )
-
-        self.matrix_plots.update(
-            matrix_up,
-            matrix_down,
-            orbitals_1,
-            orbitals_2,
-            levels=self._current_color_levels(),
-        )
-        self._update_info_label(bond_data, bond_metadata)
+        if orbitals_1 and orbitals_2:
+            self.matrix_plots.update(
+                matrix_up, matrix_down, orbitals_1, orbitals_2,
+                levels=self._current_color_levels(),
+            )
+        else:
+            self.matrix_plots.show_empty("No orbital-resolved data for the selected interactions")
+            self.matrix_plots.colorbar.setLevels(self._current_color_levels())
         self._update_navigation_buttons()
-        self._update_structure_highlight(bond_metadata)
+        self.refresh_structure_highlight()
+        if self.manual_color_levels is None:
+            self._sync_level_inputs()
         QtCore.QTimer.singleShot(0, self.matrix_plots.view_all)
 
     def _current_color_levels(self):
         if self.manual_color_levels is not None:
             return self.manual_color_levels
+
+        if self._selection_color_levels is not None:
+            return self._selection_color_levels
 
         if self.dataset is not None:
             return self.dataset.color_levels
@@ -1100,12 +1246,12 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         return minimum, maximum
 
     def refresh_structure_highlight(self):
-        if self.dataset is None:
+        if self.dataset is None or not self._structure_highlight_active:
             self._clear_structure_highlight()
             return
 
-        _, _, bond_metadata = self.dataset.get_bond(self.current_bond_index)
-        self._update_structure_highlight(bond_metadata)
+        metadata = [self.dataset.get_bond(index)[2] for index in self.selected_bond_indices]
+        self._update_structure_highlight(metadata)
 
     def _update_structure_highlight(self, bond_metadata):
         self._clear_structure_highlight(render=False)
@@ -1115,32 +1261,36 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
             return
 
         coordinates = self._current_structure_coordinates(structure_viewer)
-        atom_indexes = self._bond_atom_indexes(bond_metadata, structure_viewer.data)
-        if coordinates is None or atom_indexes is None:
+        if coordinates is None:
             self._render_structure_plot(structure_viewer.plotter)
             return
 
-        atom1_index, atom2_index = atom_indexes
-        if atom1_index >= len(coordinates) or atom2_index >= len(coordinates):
-            self._render_structure_plot(structure_viewer.plotter)
-            return
-
-        point1 = np.asarray(coordinates[atom1_index], dtype=float)
-        point2 = np.asarray(coordinates[atom2_index], dtype=float)
-        point2 = point2 + self._translation_vector(bond_metadata, structure_viewer.data)
-
-        radius = self._highlight_sphere_radius()
-        actors = [
-            self._create_highlight_sphere(point1, radius),
-            self._create_highlight_sphere(point2, radius),
-            self._create_highlight_bond(point1, point2),
-        ]
+        pairs = []
+        for metadata in bond_metadata:
+            indexes = self._bond_atom_indexes(metadata, structure_viewer.data)
+            if indexes is None or any(index >= len(coordinates) for index in indexes):
+                continue
+            point1, point2 = np.asarray(coordinates, dtype=float)[list(indexes)]
+            point2 = point2 + self._translation_vector(metadata, structure_viewer.data)
+            pairs.append((point1, point2))
+        actors = self._structure_highlight_actors_for_pairs(pairs, self._highlight_sphere_radius())
 
         for actor in actors:
             structure_viewer.plotter.renderer.AddActor(actor)
 
         self.structure_highlight_actors = actors
         self._render_structure_plot(structure_viewer.plotter)
+
+    def _structure_highlight_actors_for_pairs(self, pairs, radius):
+        atoms, bonds = {}, {}
+        for point1, point2 in pairs:
+            keys = tuple(tuple(np.round(point, 8)) for point in (point1, point2))
+            atoms.update(zip(keys, (point1, point2)))
+            if keys[0] != keys[1]:
+                bonds[tuple(sorted(keys))] = (point1, point2)
+        return [self._create_highlight_sphere(point, radius) for point in atoms.values()] + [
+            self._create_highlight_bond(*points) for points in bonds.values()
+        ]
 
     def _clear_structure_highlight(self, render=True):
         structure_viewer = self._structure_viewer()
@@ -1407,7 +1557,17 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         if self.dataset is None:
             return
 
-        bond_key, _, _ = self.dataset.get_bond(self.current_bond_index)
+        interactions = [
+            (str(key), interaction_key)
+            for index in self.selected_bond_indices
+            for key, data, _ in [self.dataset.get_bond(index)]
+            if interaction_key in (data.get("orbitals") or {})
+        ]
+        self._open_cohpcar_interactions(interactions, self.default_dir)
+
+    def _open_cohpcar_interactions(self, interactions, directory):
+        if not interactions:
+            return
 
         try:
             from lobster.cohpcar_viewer import open_cohpcar_window
@@ -1415,20 +1575,50 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
             from cohpcar_viewer import open_cohpcar_window
 
         window = open_cohpcar_window(
-            default_dir=self.default_dir,
+            default_dir=directory,
             parent=self,
             structure_viewer=self._structure_viewer(),
             structure_control=(
                 getattr(self.main_window, "structure_plot_control_tab", None)
                 if self.main_window is not None else self.standalone_structure_control
             ),
-            selected_bond_key=str(bond_key),
-            selected_interactions=[interaction_key],
+            selected_bond_key=interactions[0][0],
+            selected_interactions=[interactions[0][1]],
         )
+        if len(interactions) > 1 and window.dataset is not None:
+            window.clear_plots()
+            window.clear_selection()
+            for bond_key, interaction_key in interactions:
+                key = window.dataset.resolve_interaction_key(bond_key, interaction_key)
+                if key is not None:
+                    window.selected_by_bond.setdefault(bond_key, []).append(key)
+            window._populate_interactions()
+            window.add_selected_to_plots()
+            average = self.combination_combo.currentText() == "AVERAGE"
+            window.show_average_checkbox.setChecked(average)
+            window.show_sum_checkbox.setChecked(not average)
         self.cohpcar_plot_windows.append(window)
         window.show()
         window.raise_()
         window.activateWindow()
+
+    def _combined_total_icohp(self, bonds):
+        totals = {}
+        for spin in (Spin.up, Spin.down):
+            values = [metadata.get("total_icohp", {}).get(spin) for _, _, metadata in bonds]
+            if values and all(value is not None and np.isfinite(value) for value in values):
+                totals[spin] = float(np.mean(values) if self.combination_combo.currentText() == "AVERAGE"
+                                     else np.sum(values))
+        return totals
+
+    def _update_combined_info_label(self, bonds):
+        total_icohp = self._combined_total_icohp(bonds)
+        pairs = "; ".join(metadata.get("atom_pair", str(key)) for key, _, metadata in bonds)
+        self.info_label.setText(
+            f"{self.combination_combo.currentText()} of {len(bonds)} interactions: {pairs}      "
+            f"Total ICOHP up: {self._format_spin_icohp(total_icohp, Spin.up)}      "
+            f"Total ICOHP down: {self._format_spin_icohp(total_icohp, Spin.down)}"
+        )
 
     def _update_info_label(self, bond_data, bond_metadata):
         total_icohp = bond_metadata["total_icohp"]
@@ -1466,6 +1656,7 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         )
 
     def closeEvent(self, event):
+        self._structure_highlight_active = False
         self._clear_structure_highlight()
         super().closeEvent(event)
 
