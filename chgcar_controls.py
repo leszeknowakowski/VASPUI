@@ -957,9 +957,43 @@ class ChgcarVis(QWidget):
         bounds = widget.GetBounds()
         self.box_bounds = bounds
 
+    def _box_density_blocks(self, shape, cell):
+        """Yield bounded grid slices and masks inside the live oriented box."""
+        box = vtk.vtkPolyData()
+        self.box_widget.GetPolyData(box)
+        corners = np.array([box.GetPoint(i) for i in range(8)])
+        planes = vtk.vtkPlanes()
+        self.box_widget.GetPlanes(planes)
+        normals = np.array([planes.GetNormals().GetTuple3(i) for i in range(6)])
+        origins = np.array([planes.GetPoints().GetPoint(i) for i in range(6)])
+
+        # Match add_contours: index / (shape - 1), then the full cell matrix.
+        intervals = np.maximum(np.asarray(shape) - 1, 1)
+        corner_indices = (corners @ np.linalg.inv(cell)) * intervals
+        lower = np.clip(np.floor(corner_indices.min(axis=0)).astype(int), 0, shape)
+        upper = np.clip(np.ceil(corner_indices.max(axis=0)).astype(int) + 1, 0, shape)
+        if np.any(upper <= lower):
+            return
+
+        steps = cell / intervals[:, None]
+        coefficients = normals @ steps.T
+        offsets = np.einsum('ij,ij->i', normals, origins)
+        tolerance = 1e-9 * max(1.0, np.max(np.abs(cell)), np.max(np.abs(corners)))
+        y = np.arange(lower[1], upper[1])[None, :, None]
+        z = np.arange(lower[2], upper[2])[None, None, :]
+        # Bound temporary masks and distance arrays to about one million points.
+        chunk_size = max(1, 1_000_000 // ((upper[1] - lower[1]) * (upper[2] - lower[2])))
+        for start in range(lower[0], upper[0], chunk_size):
+            stop = min(start + chunk_size, upper[0])
+            x = np.arange(start, stop)[:, None, None]
+            inside = np.ones((stop - start, y.size, z.size), dtype=bool)
+            for (a, b, c), offset in zip(coefficients, offsets):
+                inside &= a * x + b * y + c * z - offset <= tolerance
+            yield (slice(start, stop), slice(lower[1], upper[1]), slice(lower[2], upper[2])), inside
+
     def change_charge_density(self, density_type, factor, add_contours=True):
         """
-        Change charge density grid in a box defined by a box bounds.
+        Change charge density only at grid points inside the rotated box.
         Args:
             density_type (str): type of charge density to change: total, spin, alfa, beta
             factor (float): factor to change the density grid (eg, -1, 0, 1.2)
@@ -972,29 +1006,24 @@ class ChgcarVis(QWidget):
         if data is None or self.box_widget is None:
             return
 
-        x_start, x_stop, y_start, y_stop, z_start, z_stop = [x if x >= 0 else 0 for x in self.box_bounds]
-        box_min = np.array([x_start, y_start, z_start])
-        box_max = np.array([x_stop, y_stop, z_stop])
-        voxel_size = self.chgcar_data[self.chg_file_path].voxel_size()
-        x_min, y_min, z_min = np.floor(box_min / voxel_size).astype(int)
-        x_max, y_max, z_max = np.ceil(box_max / voxel_size).astype(int)
-        grid_max = list(self.chgcar_data[self.chg_file_path].chgcar._grid)
-        x_max, y_max, z_max = [min(v, l) for v, l in zip(grid_max, [x_max, y_max, z_max])]
-
-        data[x_min: x_max, y_min: y_max, z_min: z_max] *= factor
-        self.chgcar_data[self.chg_file_path].alfa = None
-        self.chgcar_data[self.chg_file_path].beta = None
+        charge = self.chgcar_data[self.chg_file_path]
+        cell = np.asarray(charge.atoms.cell, dtype=float)
+        for region, inside in self._box_density_blocks(data.shape, cell):
+            block = data[region]
+            block[inside] *= factor
+        charge.alfa = None
+        charge.beta = None
         if add_contours:
             self.add_contours()
 
     def flip_spin_density(self):
-        """ flip spin density in a box defined by a box bounds."""
+        """Flip spin density inside the rotated box."""
         if len(self.chgcar_data[self.chg_file_path].all_numbers) < 2:
             return
         self.change_charge_density('spin', -1)
 
     def remove_density(self):
-        """ remove total and spin density from a box defined by a box bounds."""
+        """Remove total and spin density inside the rotated box."""
         if self.box_widget is None:
             return
         self.change_charge_density('total', 0, add_contours=False)
