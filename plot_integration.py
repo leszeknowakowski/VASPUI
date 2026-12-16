@@ -35,6 +35,8 @@ class PlotIntegration(QtCore.QObject):
         self.title = title
         self.units = units
         self.dialog = None
+        self._viewer_window = parent.window()
+        self._viewer_window.installEventFilter(self)
         self.rows = []
         self._watched = set()
         self._signature = None
@@ -49,15 +51,11 @@ class PlotIntegration(QtCore.QObject):
 
     def show(self):
         if self.dialog is None:
-            self.dialog = QtWidgets.QDialog(self.parent())
+            self.dialog = QtWidgets.QDialog(self._style_parent())
+            self.dialog.setAttribute(QtCore.Qt.WA_WindowPropagation, True)
+            self._viewer_window.destroyed.connect(self.dialog.deleteLater)
             self.dialog.setWindowTitle(self.title)
             self.dialog.resize(850, 420)
-            self.dialog.setStyleSheet(
-                "QDialog { background: #f5f5f5; color: #202020; }"
-                "QLabel { color: #202020; background: transparent; }"
-                "QTableWidget { background: white; color: #202020; gridline-color: #d0d0d0; }"
-                "QHeaderView::section { color: #202020; }"
-            )
             layout = QtWidgets.QVBoxLayout(self.dialog)
             self.range_label = QtWidgets.QLabel()
             layout.addWidget(self.range_label)
@@ -78,6 +76,29 @@ class PlotIntegration(QtCore.QObject):
         self.refresh()
         self.dialog.raise_()
         self.dialog.activateWindow()
+
+    def _style_parent(self):
+        """Inherit the chosen application style, bypassing plot-local styles."""
+        widget = self.parent()
+        visited = set()
+        while widget not in visited:
+            visited.add(widget)
+            ancestor = widget.parentWidget()
+            if ancestor is None:
+                # The LOBSTER DOS window stores its owner as a Python attribute.
+                owner = getattr(widget, "parent", None)
+                if isinstance(owner, QtWidgets.QWidget):
+                    ancestor = owner
+            if ancestor is None:
+                break
+            widget = ancestor
+        return widget
+
+    def eventFilter(self, source, event):
+        if (source is self._viewer_window and self.dialog is not None
+                and event.type() in (QtCore.QEvent.Hide, QtCore.QEvent.Close)):
+            self.dialog.close()
+        return super().eventFilter(source, event)
 
     def schedule_refresh(self, *_args):
         if self.dialog is not None and self.dialog.isVisible() and not self.timer.isActive():

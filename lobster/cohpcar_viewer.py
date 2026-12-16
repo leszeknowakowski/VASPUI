@@ -469,6 +469,8 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.selected_interactions = list(selected_interactions or [])
         self.selected_by_bond: dict[str, list[str]] = {}
         self.interaction_boxes = []
+        self.interaction_buttons = {}
+        self._interaction_button_groups = []
         self.updating_checkboxes = False
         self.plot_entries: list[CohpPlotEntry] = []
         self.selection_sums: list[tuple[CohpPlotEntry, ...]] = []
@@ -551,10 +553,15 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.interaction_widget.setObjectName("cohpcarInteractionList")
         self.interaction_layout = QtWidgets.QVBoxLayout(self.interaction_widget)
         self.interaction_layout.setAlignment(QtCore.Qt.AlignTop)
+        self.interaction_selection_panel = QtWidgets.QWidget()
+        self.interaction_selection_layout = QtWidgets.QVBoxLayout(self.interaction_selection_panel)
+        self.interaction_selection_layout.setContentsMargins(0, 0, 0, 0)
+        self.interaction_layout.addWidget(self.interaction_selection_panel)
 
         interaction_scroll = QtWidgets.QScrollArea()
         interaction_scroll.setWidgetResizable(True)
         interaction_scroll.setWidget(self.interaction_widget)
+        self.interaction_scroll = interaction_scroll
 
         left_panel = QtWidgets.QWidget()
         left_panel.setObjectName("cohpcarSidePanel")
@@ -832,7 +839,73 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             self.interaction_boxes.append(box)
 
         self.updating_checkboxes = False
+        self._populate_interaction_buttons(bond_key)
         self._update_selection_info()
+
+    def _populate_interaction_buttons(self, bond_key):
+        groups = {}
+        for box in self.interaction_boxes:
+            key = box.property("interaction_key")
+            if key == TOTAL_INTERACTION_KEY:
+                continue
+            sites = self.dataset.interaction_sites(bond_key, key)
+            for atom, orbital in sites or ():
+                if orbital is not None:
+                    boxes = groups.setdefault(atom, {}).setdefault(orbital, [])
+                    if box not in boxes:
+                        boxes.append(box)
+
+        for atom, orbitals in groups.items():
+            group = QtWidgets.QGroupBox(atom)
+            grid = QtWidgets.QGridLayout(group)
+            atom_boxes = tuple(dict.fromkeys(box for boxes in orbitals.values() for box in boxes))
+            button = self._interaction_toggle_button("All orbitals", atom_boxes, (atom, None))
+            grid.addWidget(button, 0, 0, 1, 3)
+            families = {}
+            for orbital, boxes in orbitals.items():
+                match = re.match(r"^\d*([spdf])", orbital)
+                if match:
+                    families.setdefault(match[1], []).append((orbital, boxes))
+            selectors = []
+            for family, members in families.items():
+                if len(members) > 1:
+                    boxes = tuple(dict.fromkeys(box for _, boxes in members for box in boxes))
+                    selectors.append((f"{family} (all)", boxes, (atom, f"__family_{family}")))
+            selectors.extend((orbital, tuple(boxes), (atom, orbital)) for orbital, boxes in orbitals.items())
+            for index, (text, boxes, key) in enumerate(selectors):
+                grid.addWidget(self._interaction_toggle_button(text, boxes, key), 1 + index // 3, index % 3)
+            self.interaction_selection_layout.addWidget(group)
+        self.interaction_selection_panel.setVisible(bool(groups))
+        if groups:
+            self.interaction_scroll.setMinimumWidth(
+                self.interaction_selection_panel.minimumSizeHint().width() + 48
+            )
+        self._update_interaction_buttons()
+
+    def _interaction_toggle_button(self, text, boxes, key):
+        button = QtWidgets.QPushButton(text)
+        button.setCheckable(True)
+        atom, orbital = key
+        label = f"{atom} {text}"
+        button.setToolTip(f"Select all {len(boxes)} interactions for {label}; deselect if all are selected")
+        button.clicked.connect(lambda checked=False, targets=boxes: self._toggle_interaction_boxes(targets))
+        self.interaction_buttons[key] = button
+        self._interaction_button_groups.append((button, boxes))
+        return button
+
+    def _toggle_interaction_boxes(self, boxes):
+        checked = not all(box.isChecked() for box in boxes)
+        self.updating_checkboxes = True
+        try:
+            for box in boxes:
+                box.setChecked(checked)
+        finally:
+            self.updating_checkboxes = False
+        self.plot_selected()
+
+    def _update_interaction_buttons(self):
+        for button, boxes in self._interaction_button_groups:
+            button.setChecked(all(box.isChecked() for box in boxes))
 
     def _resolved_selected_interactions(self, bond_key):
         resolved = []
@@ -846,9 +919,16 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         return resolved
 
     def _clear_interaction_boxes(self):
+        self.interaction_buttons = {}
+        self._interaction_button_groups = []
+        while self.interaction_selection_layout.count():
+            widget = self.interaction_selection_layout.takeAt(0).widget()
+            widget.hide()
+            widget.deleteLater()
         while self.interaction_boxes:
             box = self.interaction_boxes.pop()
             self.interaction_layout.removeWidget(box)
+            box.hide()
             box.deleteLater()
 
     def current_bond_key(self):
@@ -873,6 +953,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         bond_key = self.current_bond_key()
         if bond_key is not None:
             self.selected_by_bond[str(bond_key)] = list(self.selected_interactions)
+        self._update_interaction_buttons()
         self._update_selection_info()
 
     def clear_selection(self):
@@ -882,6 +963,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.updating_checkboxes = False
         self.selected_interactions = []
         self.selected_by_bond = {}
+        self._update_interaction_buttons()
         self._update_selection_info()
 
     def selected_plot_entries(self):
@@ -1362,6 +1444,19 @@ QPushButton:hover {
 QPushButton:pressed {
     background-color: #11161c;
     border-color: #d4a84f;
+}
+
+QPushButton:checked {
+    background-color: #2f7fa5;
+    border-color: #8bd3ec;
+}
+
+QGroupBox {
+    color: #dce5ee;
+    border: 1px solid #334050;
+    border-radius: 6px;
+    margin-top: 9px;
+    padding-top: 9px;
 }
 
 QComboBox {
