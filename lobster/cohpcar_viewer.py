@@ -12,6 +12,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 from pyqtgraph.graphicsItems.LegendItem import ItemSample
+from plot_integration import PlotIntegration, tag_curve
 
 try:
     from pymatgen.electronic_structure.core import Spin
@@ -107,8 +108,8 @@ class CohpcarDataset:
             warnings.warn(f"Could not load optional ICOHP values from {filename}: {error}", stacklevel=2)
             return {}
 
-    def interaction_icohp(self, bond_key, interaction_key):
-        """Return ICOHP at EF summed over the available spin channels."""
+    def interaction_icohp(self, bond_key, interaction_key, spin=None):
+        """Return ICOHP at EF for a spin, or its spin sum when unspecified."""
         bond_data = getattr(self, "icohp_data", {}).get(str(bond_key))
         if bond_data is None:
             return None
@@ -129,21 +130,34 @@ class CohpcarDataset:
             values = orbital_data.get("icohp", {})
         if not values:
             return None
-        value = sum(float(value) for value in values.values())
+        if spin is not None and spin not in values:
+            return None
+        value = float(values[spin]) if spin is not None else sum(float(value) for value in values.values())
         return value if np.isfinite(value) else None
 
     def icohp_label(self, entries, summed=False):
         if not getattr(self, "icohp_data", {}):
             return ""
-        values = [self.interaction_icohp(entry.bond_key, entry.interaction_key) for entry in entries]
         prefix = "Sum ICOHP" if summed else "ICOHP"
-        if not values or any(value is None for value in values):
-            return f" | {prefix}: N/A"
-        value = sum(values)
-        # Do not display negative zero after rounding to two decimals.
-        if abs(value) < 0.005:
-            value = 0.0
-        return f" | {prefix}: {value:.2f} eV"
+        spins = [Spin.up]
+        if any(
+            Spin.down in data.get("icohp", {})
+            for bond in self.icohp_data.values()
+            for data in [bond, *(bond.get("orbitals") or {}).values()]
+        ):
+            spins.append(Spin.down)
+        labels = []
+        for spin in spins:
+            values = [self.interaction_icohp(entry.bond_key, entry.interaction_key, spin) for entry in entries]
+            arrow = "↑" if spin == Spin.up else "↓"
+            if not values or any(value is None for value in values):
+                labels.append(f"{prefix} {arrow}: N/A")
+                continue
+            value = sum(values)
+            if abs(value) < 0.005:
+                value = 0.0
+            labels.append(f"{prefix} {arrow}: {value:.2f} eV")
+        return " | " + " | ".join(labels)
 
     def _read_header_metadata(self):
         metadata: dict[str, CohpBondMetadata] = {}
@@ -557,6 +571,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.export_pdf_button = QtWidgets.QPushButton("Export PDF")
         self.export_pdf_button.setToolTip("Export the bounded plot, including curves and legend")
         left_layout.addWidget(self.export_pdf_button)
+        self.integration_layout = left_layout
         splitter.addWidget(left_panel)
 
         self.plot_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -628,6 +643,9 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
         self.bounded_plot.sigRangeChanged.connect(self.update_region_from_bounded_plot)
         self._reset_plot_overlays()
+        self.integration = PlotIntegration(self.bounded_plot, self, "COHP integrals", "eV")
+        self.integrate_button = self.integration.button
+        self.integration_layout.addWidget(self.integrate_button)
 
     def _connect_signals(self):
         self.open_file_button.clicked.connect(self.open_file)
@@ -1156,13 +1174,16 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     self.dataset.energies,
                     pen=pen,
                 )
+                tag_curve(item, label.split(" | ", 1)[0], "alpha" if spin == Spin.up else "beta")
                 items[spin] = item
         for legend, items in zip(self.plot_legends, plotted_items):
             if items:
                 display_label = escape(label)
                 if label.startswith("Sum "):
                     display_label = display_label.replace("; ", ";<br>")
-                    display_label = display_label.replace(" | Sum ICOHP:", "<br>Sum ICOHP:")
+                for prefix in ("ICOHP", "Sum ICOHP"):
+                    display_label = display_label.replace(f" | {prefix} ↑:", f"<br>{prefix} ↑:")
+                    display_label = display_label.replace(f" | {prefix} ↓:", f"; {prefix} ↓:")
                 legend.addItem(SpinPairSample(items), display_label)
                 legend.items[-1][1].setToolTip(label)
 

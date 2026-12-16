@@ -17,6 +17,7 @@ from lobster.lobster_outputs import Doscar as DOSCAR
 from pymatgen.core.periodic_table import Element
 from pymatgen.electronic_structure.core import Spin
 from dos_plot_widget import DosPlotWidget, MergedPlotDataItem
+from plot_integration import tag_curve
 
 
 class _DosDataShim:
@@ -446,7 +447,7 @@ class DosWindow(QMainWindow):
                     pen = pg.mkPen(picked[orb_num], width=WIDTH)
                     name = f"{self.get_entity_name(ent)}_{orb}"
                     full_plot.plot(up, energies, pen=pen, name=name)
-                    bounded_plot.plot(up, energies, pen=pen, name=name)
+                    tag_curve(bounded_plot.plot(up, energies, pen=pen, name=name), name, "alpha")
 
                 if Spin.down in data:
 
@@ -455,16 +456,17 @@ class DosWindow(QMainWindow):
 
                     pen = pg.mkPen(picked[orb_num], width=WIDTH)
                     full_plot.plot(down, energies, pen=pen)
-                    bounded_plot.plot(down, energies, pen=pen)
+                    tag_curve(bounded_plot.plot(down, energies, pen=pen),
+                              f"{self.get_entity_name(ent)}_{orb}", "beta", display_sign=-1)
 
         # plot summed DOS
         sum_pen = pg.mkPen(width=0.8)
         full_plot.plot(sum_up, energies, pen=sum_pen, name="SUM")
-        bounded_plot.plot(sum_up, energies, pen=sum_pen, name="SUM")
+        tag_curve(bounded_plot.plot(sum_up, energies, pen=sum_pen, name="SUM"), "SUM", "alpha")
 
         if self.doscar.is_spin_polarized:
             full_plot.plot(sum_down, energies, pen=sum_pen)
-            bounded_plot.plot(sum_down, energies, pen=sum_pen)
+            tag_curve(bounded_plot.plot(sum_down, energies, pen=sum_pen), "SUM", "beta", display_sign=-1)
 
         self.refresh_weighted_mean()
         self.update_dos_threshold_regions(selected_entities, selected_orbitals)
@@ -540,6 +542,7 @@ class DosWindow(QMainWindow):
         pen = pg.mkPen(color, width=2.5)
         full_up = MergedPlotDataItem(data_up, energies, pen=pen)
         bounded_up = MergedPlotDataItem(data_up, energies, pen=pen)
+        tag_curve(bounded_up, label, "alpha")
 
         self.dos_plot.full_range_plot.addItem(full_up)
         self.dos_plot.bounded_plot.addItem(bounded_up)
@@ -547,6 +550,7 @@ class DosWindow(QMainWindow):
         if data_down is not None:
             full_down = MergedPlotDataItem(data_down, energies, pen=pen)
             bounded_down = MergedPlotDataItem(data_down, energies, pen=pen)
+            tag_curve(bounded_down, label, "beta", display_sign=-1)
             self.dos_plot.full_range_plot.addItem(full_down)
             self.dos_plot.bounded_plot.addItem(bounded_down)
 

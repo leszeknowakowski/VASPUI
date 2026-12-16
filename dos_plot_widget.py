@@ -10,6 +10,7 @@ if True:
     import numpy as np
     from itertools import cycle
     from pyqtgraph.exporters.Exporter import Exporter
+    from plot_integration import PlotIntegration, tag_curve
 
 
 class DosPlotWidget(QWidget):
@@ -94,6 +95,9 @@ class DosPlotWidget(QWidget):
         self.bounded_plot.getViewBox().sigXRangeChanged.connect(lambda: self.update_ticks(self.bounded_plot))
         self.region.sigRegionChanged.connect(self.refresh_mean_dos_lines)
         self.bounded_plot.getViewBox().sigXRangeChanged.connect(lambda: self.refresh_mean_dos_lines())
+        self.integration = PlotIntegration(self.bounded_plot, self, "DOS integrals", "states")
+        self.integrate_button = self.integration.button
+        self.layout.addWidget(self.integrate_button)
 
     def nice_spacing(self, raw_step):
         """
@@ -428,11 +432,12 @@ class DosPlotWidget(QWidget):
                                           pen=pen,
                                           name=f'{atom_name}_{orbital_name}'
                                           )
-                self.bounded_plot.plot(plot_data,
+                bounded_item = self.bounded_plot.plot(plot_data,
                                        nrg,
                                        pen=pen,
                                        name=f'{atom_name}_{orbital_name}'
                                        )
+                tag_curve(bounded_item, f'{atom_name}_{orbital_name}', "alpha")
 
         # plot dataset down
         for atom_index in selected_atoms:
@@ -447,10 +452,13 @@ class DosPlotWidget(QWidget):
                                           nrg,
                                           pen=pen,
                                           )
-                self.bounded_plot.plot([-x for x in plot_data],
+                bounded_item = self.bounded_plot.plot([-x for x in plot_data],
                                        nrg,
                                        pen=pen,
                                        )
+                tag_curve(bounded_item,
+                          f'{self.data.atoms_symb_and_num[atom_index]}_{self.data.orbitals[orbital_index]}',
+                          "beta", display_sign=-1)
 
         if selected_data_up or selected_data_down:
             sum_up = np.sum(np.asarray(selected_data_up, dtype=float), axis=0) if selected_data_up else np.zeros_like(nrg, dtype=float)
@@ -483,10 +491,11 @@ class DosPlotWidget(QWidget):
         self.clear_plot_data(self.bounded_plot)
         self.clear_mean_dos_entries(kind="separate")
         self.full_range_plot.plot(datasetup, nrg, pen=pg.mkPen('b'))
-        self.bounded_plot.plot(datasetup, nrg, pen=pg.mkPen('b'))
+        tag_curve(self.bounded_plot.plot(datasetup, nrg, pen=pg.mkPen('b')), "Total DOS", "alpha")
 
         self.full_range_plot.plot([-x for x in datasetdown], nrg, pen=pg.mkPen('b'))
-        self.bounded_plot.plot([-x for x in datasetdown], nrg, pen=pg.mkPen('b'))
+        tag_curve(self.bounded_plot.plot([-x for x in datasetdown], nrg, pen=pg.mkPen('b')),
+                  "Total DOS", "beta", display_sign=-1)
 
     def create_label(self, orbital_up, orbital_down, atom_no_up, atom_no_down):
         """
@@ -623,6 +632,8 @@ class DosPlotWidget(QWidget):
 
         merged_item_down_full = MergedPlotDataItem([-x for x in merged_data_down], nrg, pen=pg.mkPen(color))
         merged_item_down_bound = MergedPlotDataItem([-x for x in merged_data_down], nrg, pen=pg.mkPen(color))
+        tag_curve(merged_item_up_bound, label, "alpha")
+        tag_curve(merged_item_down_bound, label, "beta", display_sign=-1)
         self.full_range_plot.addItem(merged_item_down_full)
         self.bounded_plot.addItem(merged_item_down_bound)
         self.add_mean_dos_entry(
