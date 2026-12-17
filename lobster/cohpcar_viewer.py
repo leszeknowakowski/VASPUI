@@ -479,6 +479,9 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.plot_entries: list[CohpPlotEntry] = []
         self.selection_sums: list[tuple[CohpPlotEntry, ...]] = []
         self.plot_legends = []
+        self.selected_curve_key = None
+        self._plotted_curve_items = []
+        self._legend_curve_items = []
         self.region = None
         self.current_region = (-5.0, 5.0)
         self.updating_region = False
@@ -769,6 +772,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             self.load_file(filename)
 
     def load_file(self, filename, selected_bond_key=None, selected_interactions=None):
+        self.selected_curve_key = None
         self.selected_by_bond = {}
         try:
             self.dataset = CohpcarDataset(filename)
@@ -1045,6 +1049,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.redraw_active_plots()
 
     def clear_plots(self):
+        self.selected_curve_key = None
         self.plot_entries = []
         self.selection_sums = []
         self.redraw_active_plots()
@@ -1095,6 +1100,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     self.SUM_SPIN_UP_COLOR,
                     down_color=self.SUM_SPIN_DOWN_COLOR,
                     linewidth=self.SUM_LINEWIDTH,
+                    curve_key=("sum", tuple(selection)),
                 )
 
         if self.show_average_checkbox.isChecked():
@@ -1115,8 +1121,10 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                 self.AVERAGE_SPIN_UP_COLOR,
                 down_color=self.AVERAGE_SPIN_DOWN_COLOR,
                 linewidth=self.AVERAGE_LINEWIDTH,
+                curve_key=("average", tuple(valid_entries)),
             )
 
+        self._update_curve_highlights()
         self.update_bounded_plot_y_range()
         self.refresh_structure_highlights()
 
@@ -1253,9 +1261,10 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             entry.interaction_key,
         )
         label = self._plot_entry_label(entry)
-        self._plot_interaction(curves, label, color)
+        self._plot_interaction(curves, label, color,
+                               curve_key=("interaction", entry.bond_key, entry.interaction_key))
 
-    def _plot_interaction(self, curves, label, color, down_color=None, linewidth=None):
+    def _plot_interaction(self, curves, label, color, down_color=None, linewidth=None, curve_key=None):
         mode = self.spin_combo.currentData()
         visible_spins = {Spin.up, Spin.down} if mode == "both" else {Spin.up if mode == "up" else Spin.down}
         up_color = QtGui.QColor(color)
@@ -1271,6 +1280,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         ]
 
         plotted_items = [{}, {}]
+        curve_key = curve_key if curve_key is not None else ("label", label)
         for spin, spin_color in spin_specs:
             if spin not in curves or spin not in visible_spins:
                 continue
@@ -1291,6 +1301,14 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     pen=pen,
                 )
                 tag_curve(item, label.split(" | ", 1)[0], "alpha" if spin == Spin.up else "beta")
+                item.cohp_curve_key = (curve_key, spin)
+                item.cohp_base_pen = QtGui.QPen(pen)
+                item.cohp_base_z = item.zValue()
+                item.cohp_highlighted = False
+                item.setCurveClickable(True, width=12)
+                item.curve.setCursor(QtCore.Qt.PointingHandCursor)
+                item.sigClicked.connect(self._plot_curve_clicked)
+                self._plotted_curve_items.append(item)
                 items[spin] = item
         for legend, items in zip(self.plot_legends, plotted_items):
             if items:
@@ -1307,7 +1325,71 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     separator = "; " if f"{prefix} ↑:" in legend_label else "<br>"
                     display_label = display_label.replace(f" | {prefix} ↓:", f"{separator}{prefix} ↓:")
                 legend.addItem(SpinPairSample(items), display_label)
-                legend.items[-1][1].setToolTip(legend_label)
+                sample, legend_text = legend.items[-1]
+                legend_text.cohp_highlighted = False
+                legend_text.setToolTip(legend_label)
+                self._legend_curve_items.append((sample, legend_text, dict(legend_text.opts), items))
+
+    def _plot_curve_clicked(self, item, event):
+        if event is not None and event.button() != QtCore.Qt.LeftButton:
+            return
+        if event is not None and hasattr(event, "scenePos"):
+            item = self._nearest_plot_curve(item, event.scenePos())
+        key = item.cohp_curve_key
+        self.selected_curve_key = None if self.selected_curve_key == key else key
+        self._update_curve_highlights()
+
+    def _nearest_plot_curve(self, clicked_item, position):
+        """Resolve overlapping click margins by distance in screen coordinates."""
+        nearest, best_distance = clicked_item, float("inf")
+        for item in self._plotted_curve_items:
+            if not item.isVisible() or item.getViewBox() is not clicked_item.getViewBox():
+                continue
+            x, y = item.getData()
+            if x is None or y is None or len(x) < 2:
+                continue
+            transform = item.sceneTransform()
+            screen_x = transform.m11() * x + transform.m21() * y + transform.dx()
+            screen_y = transform.m12() * x + transform.m22() * y + transform.dy()
+            dx, dy = np.diff(screen_x), np.diff(screen_y)
+            px, py = position.x() - screen_x[:-1], position.y() - screen_y[:-1]
+            lengths = dx * dx + dy * dy
+            fraction = np.clip(np.divide(px * dx + py * dy, lengths,
+                                         out=np.zeros_like(lengths), where=lengths > 0), 0, 1)
+            distances = (px - fraction * dx) ** 2 + (py - fraction * dy) ** 2
+            finite = distances[np.isfinite(distances)]
+            if finite.size and finite.min() < best_distance:
+                best_distance = finite.min()
+                nearest = item
+        return nearest
+
+    def _update_curve_highlights(self):
+        for item in self._plotted_curve_items:
+            selected = item.cohp_curve_key == self.selected_curve_key
+            if selected == item.cohp_highlighted:
+                continue
+            item.cohp_highlighted = selected
+            pen = QtGui.QPen(item.cohp_base_pen)
+            if selected:
+                pen.setWidthF(pen.widthF() + 1.8)
+                color = pen.color()
+                color.setAlpha(255)
+                pen.setColor(color)
+            item.setPen(pen)
+            item.setShadowPen(pg.mkPen("#ffd166", width=pen.widthF() + 3) if selected else None)
+            item.setZValue(item.cohp_base_z + 100 if selected else item.cohp_base_z)
+        for sample, label, options, items in self._legend_curve_items:
+            selected = any(item.cohp_curve_key == self.selected_curve_key for item in items.values())
+            if selected == label.cohp_highlighted:
+                if selected:
+                    sample.update()
+                continue
+            label.cohp_highlighted = selected
+            style = dict(options)
+            if selected:
+                style.update(color="#ffd166", bold=True)
+            label.setText(label.text, **style)
+            sample.update()
 
     def _plot_entry_label(self, entry):
         icohp_label = self.dataset.icohp_label([entry])
@@ -1324,6 +1406,8 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         return interaction_label + icohp_label
 
     def _reset_plot_overlays(self):
+        self._plotted_curve_items = []
+        self._legend_curve_items = []
         self._clear_plot_widget(self.full_range_plot)
         self._clear_plot_widget(self.bounded_plot)
         self._create_region()
