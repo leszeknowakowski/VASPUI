@@ -61,13 +61,26 @@ class CohpPlotEntry:
 class SpinPairSample(ItemSample):
     """Show the two spin pens beside a single interaction label."""
 
+    SAMPLE_WIDTH = 68
+    SAMPLE_HEIGHT = 22
+
     def __init__(self, items):
         super().__init__(next(iter(items.values())))
         self.spin_items = items
+        self.line_offset = 36
+        self.setMinimumSize(self.SAMPLE_WIDTH, self.SAMPLE_HEIGHT)
+        self.setMaximumSize(self.SAMPLE_WIDTH, self.SAMPLE_HEIGHT)
+        self.setPreferredSize(self.SAMPLE_WIDTH, self.SAMPLE_HEIGHT)
         self.setToolTip(
             "Top line: spin up; bottom line: spin down" if len(items) == 2
             else "Spin up" if Spin.up in items else "Spin down"
         )
+
+    def boundingRect(self):
+        return QtCore.QRectF(0, 0, self.SAMPLE_WIDTH, self.SAMPLE_HEIGHT)
+
+    def sizeHint(self, which, constraint=QtCore.QSizeF()):
+        return QtCore.QSizeF(self.SAMPLE_WIDTH, self.SAMPLE_HEIGHT)
 
     def paint(self, painter, *args):
         x = getattr(self, "line_offset", 0)
@@ -84,22 +97,45 @@ class InteractionLegendSample(SpinPairSample):
     def __init__(self, items, checkbox):
         super().__init__(items)
         self.checkbox = checkbox
-        self.line_offset = 26
         self.proxy = QtWidgets.QGraphicsProxyWidget(self)
         self.proxy.setWidget(checkbox)
         self.proxy.setPos(0, 0)
         checkbox.setFixedSize(22, 22)
-        self.setMinimumSize(48, 22)
-        self.setPreferredSize(48, 22)
-
-    def boundingRect(self):
-        return QtCore.QRectF(0, 0, 48, 22)
 
     def mouseClickEvent(self, event):
         # Swatch clicks use the same whole-interaction toggle as the checkbox.
         if event.button() == QtCore.Qt.LeftButton:
             self.checkbox.click()
             event.accept()
+
+
+class ClickableLegendLabel(pg.LabelItem):
+    sigClicked = QtCore.Signal()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setAcceptedMouseButtons(QtCore.Qt.LeftButton)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.item.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self.item.setTextInteractionFlags(QtCore.Qt.NoTextInteraction)
+
+    def mouseClickEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton:
+            event.accept()
+            self.sigClicked.emit()
+
+
+class CohpLegendItem(pg.LegendItem):
+    def addItem(self, item, name):
+        if not isinstance(item, SpinPairSample):
+            return super().addItem(item, name)
+        label = ClickableLegendLabel(
+            name, color=self.opts["labelTextColor"], justify="left",
+            size=self.opts["labelTextSize"], bold=False,
+        )
+        self.items.append((item, label))
+        self._addItemToLayout(item, label)
+        self.updateSize()
 
 
 class CohpcarDataset:
@@ -1440,6 +1476,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     sample = SpinPairSample(items)
                 legend.addItem(sample, display_label)
                 sample, legend_text = legend.items[-1]
+                legend_text.sigClicked.connect(lambda target=curve_key: self._legend_name_clicked(target))
                 legend_text.cohp_highlighted = False
                 legend_text.setToolTip(legend_label)
                 self._legend_curve_items.append((sample, legend_text, dict(legend_text.opts), items))
@@ -1452,6 +1489,17 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         key = item.cohp_curve_key
         self.selected_curve_key = None if self.selected_curve_key == key else key
         self._update_curve_highlights()
+
+    def _legend_name_clicked(self, curve_key):
+        if not any(item.cohp_curve_key[0] == curve_key and item.isVisible()
+                   for item in self._plotted_curve_items):
+            return
+        key = (curve_key, None)  # A shared legend name represents both spin channels.
+        self.selected_curve_key = None if self.selected_curve_key == key else key
+        self._update_curve_highlights()
+
+    def _curve_is_highlighted(self, key):
+        return self.selected_curve_key == key or self.selected_curve_key == (key[0], None)
 
     def _nearest_plot_curve(self, clicked_item, position):
         """Resolve overlapping click margins by distance in screen coordinates."""
@@ -1479,7 +1527,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
     def _update_curve_highlights(self):
         for item in self._plotted_curve_items:
-            selected = item.cohp_curve_key == self.selected_curve_key
+            selected = self._curve_is_highlighted(item.cohp_curve_key)
             if selected == item.cohp_highlighted:
                 continue
             item.cohp_highlighted = selected
@@ -1493,7 +1541,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             item.setShadowPen(pg.mkPen("#ffd166", width=pen.widthF() + 3) if selected else None)
             item.setZValue(item.cohp_base_z + 100 if selected else item.cohp_base_z)
         for sample, label, options, items in self._legend_curve_items:
-            selected = any(item.cohp_curve_key == self.selected_curve_key for item in items.values())
+            selected = any(self._curve_is_highlighted(item.cohp_curve_key) for item in items.values())
             if selected == label.cohp_highlighted:
                 if selected:
                     sample.update()
@@ -1557,7 +1605,10 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         ]
 
     def _make_legend(self, plot_widget, offset, title):
-        legend = pg.LegendItem(offset=offset, labelTextColor=self.AXIS_COLOR)
+        legend = CohpLegendItem(offset=offset, labelTextColor=self.AXIS_COLOR)
+        legend.layout.setColumnMinimumWidth(0, SpinPairSample.SAMPLE_WIDTH)
+        legend.layout.setColumnMaximumWidth(0, SpinPairSample.SAMPLE_WIDTH)
+        legend.layout.setHorizontalSpacing(8)
         legend.setParentItem(plot_widget.getPlotItem())
         legend.setBrush(pg.mkBrush(17, 22, 28, 230))
         legend.setPen(pg.mkPen("#405064"))
