@@ -70,11 +70,36 @@ class SpinPairSample(ItemSample):
         )
 
     def paint(self, painter, *args):
+        x = getattr(self, "line_offset", 0)
         for spin, y in ((Spin.up, 6), (Spin.down, 15)):
             if spin in self.spin_items:
                 painter.setPen(self.spin_items[spin].opts["pen"])
-                painter.drawLine(0, y if len(self.spin_items) == 2 else 10, 20,
+                painter.drawLine(x, y if len(self.spin_items) == 2 else 10, x + 20,
                                  y if len(self.spin_items) == 2 else 10)
+
+
+class InteractionLegendSample(SpinPairSample):
+    """One interaction checkbox, shared by both spin swatches."""
+
+    def __init__(self, items, checkbox):
+        super().__init__(items)
+        self.checkbox = checkbox
+        self.line_offset = 26
+        self.proxy = QtWidgets.QGraphicsProxyWidget(self)
+        self.proxy.setWidget(checkbox)
+        self.proxy.setPos(0, 0)
+        checkbox.setFixedSize(22, 22)
+        self.setMinimumSize(48, 22)
+        self.setPreferredSize(48, 22)
+
+    def boundingRect(self):
+        return QtCore.QRectF(0, 0, 48, 22)
+
+    def mouseClickEvent(self, event):
+        # Swatch clicks use the same whole-interaction toggle as the checkbox.
+        if event.button() == QtCore.Qt.LeftButton:
+            self.checkbox.click()
+            event.accept()
 
 
 class CohpcarDataset:
@@ -477,6 +502,11 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self._interaction_button_groups = []
         self.updating_checkboxes = False
         self.plot_entries: list[CohpPlotEntry] = []
+        self.legend_entries: list[CohpPlotEntry] = []
+        self.legend_checkboxes = {}
+        self._legend_redraw_timer = QtCore.QTimer(self)
+        self._legend_redraw_timer.setSingleShot(True)
+        self._legend_redraw_timer.timeout.connect(self.redraw_active_plots)
         self.selection_sums: list[tuple[CohpPlotEntry, ...]] = []
         self.plot_legends = []
         self.selected_curve_key = None
@@ -787,6 +817,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.selected_bond_key = selected_bond_key
         self.selected_interactions = list(selected_interactions or [])
         self.plot_entries = []
+        self.legend_entries = []
         self.selection_sums = []
         self._populate_bonds()
 
@@ -929,6 +960,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             self.selected_by_bond[bond_key] = [
                 key for key in self.dataset.interaction_keys(bond_key) if key in selected_keys
             ]
+        self._sync_plotted_selection(entries)
         current_keys = self.selected_by_bond.get(str(self.current_bond_key()), [])
         self.updating_checkboxes = True
         try:
@@ -989,7 +1021,11 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         bond_key = self.current_bond_key()
         if bond_key is not None:
             self.selected_by_bond[str(bond_key)] = list(self.selected_interactions)
+            self._sync_plotted_selection(
+                entry for entry in self.legend_entries if entry.bond_key == str(bond_key)
+            )
         self._update_interaction_buttons()
+        self._sync_legend_checkboxes()
         self._update_selection_info()
 
     def clear_selection(self):
@@ -1000,6 +1036,57 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.selected_interactions = []
         self.selected_by_bond = {}
         self._update_interaction_buttons()
+        self._sync_legend_checkboxes()
+        self._update_selection_info()
+
+    def _sync_legend_checkboxes(self):
+        for entry, boxes in self.legend_checkboxes.items():
+            checked = entry.interaction_key in self.selected_by_bond.get(entry.bond_key, [])
+            for box in boxes:
+                previous = box.blockSignals(True)
+                box.setChecked(checked)
+                box.blockSignals(previous)
+
+    def _sync_plotted_selection(self, entries):
+        """Apply checkbox changes to already-added interactions, as spin pairs."""
+        changed = False
+        for entry in entries:
+            if entry not in self.legend_entries:
+                continue
+            checked = entry.interaction_key in self.selected_by_bond.get(entry.bond_key, [])
+            if checked and entry not in self.plot_entries:
+                self.plot_entries.append(entry)
+                changed = True
+            elif not checked and entry in self.plot_entries:
+                self.plot_entries.remove(entry)
+                if (self.selected_curve_key is not None
+                        and self.selected_curve_key[0] == ("interaction", entry.bond_key, entry.interaction_key)):
+                    self.selected_curve_key = None
+                changed = True
+        if changed:
+            # Do not destroy a proxy checkbox while its click event is running.
+            self._legend_redraw_timer.start(0)
+
+    def _legend_interaction_toggled(self, entry, checked):
+        keys = set(self.selected_by_bond.get(entry.bond_key, []))
+        if checked:
+            keys.add(entry.interaction_key)
+        else:
+            keys.discard(entry.interaction_key)
+        self.selected_by_bond[entry.bond_key] = [
+            key for key in self.dataset.interaction_keys(entry.bond_key) if key in keys
+        ]
+        self._sync_plotted_selection((entry,))
+        if str(self.current_bond_key()) == entry.bond_key:
+            self.updating_checkboxes = True
+            try:
+                for box in self.interaction_boxes:
+                    box.setChecked(box.property("interaction_key") in keys)
+            finally:
+                self.updating_checkboxes = False
+            self.selected_interactions = self.selected_interaction_keys()
+        self._update_interaction_buttons()
+        self._sync_legend_checkboxes()
         self._update_selection_info()
 
     def selected_plot_entries(self):
@@ -1032,6 +1119,8 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
         added_count = 0
         for entry in selection_entries:
+            if entry not in self.legend_entries:
+                self.legend_entries.append(entry)
             if entry in self.plot_entries:
                 continue
             self.plot_entries.append(entry)
@@ -1051,11 +1140,13 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
     def clear_plots(self):
         self.selected_curve_key = None
         self.plot_entries = []
+        self.legend_entries = []
         self.selection_sums = []
         self.redraw_active_plots()
         self._update_selection_info()
 
     def redraw_active_plots(self):
+        self._legend_redraw_timer.stop()
         self._reset_plot_overlays()
 
         if self.dataset is None:
@@ -1063,7 +1154,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             self.info_label.setText("No COHPCAR data loaded")
             return
 
-        if not self.plot_entries:
+        if not self.legend_entries:
             self.refresh_structure_highlights()
             return
 
@@ -1076,13 +1167,20 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                 valid_entries.append(entry)
 
         self.plot_entries = valid_entries
-        colors = self._colors_for_count(len(valid_entries))
+        self.legend_entries = [
+            entry for entry in self.legend_entries
+            if self.dataset.resolve_interaction_key(entry.bond_key, entry.interaction_key) is not None
+        ]
+        colors = self._colors_for_count(len(self.legend_entries))
 
-        for index, entry in enumerate(valid_entries):
-            self._plot_entry(entry, colors[index])
+        for index, entry in enumerate(self.legend_entries):
+            self._plot_entry(entry, colors[index], visible=entry in valid_entries)
 
         if self.show_sum_checkbox.isChecked():
             for selection in self.selection_sums:
+                active_selection = tuple(entry for entry in selection if entry in valid_entries)
+                if not active_selection:
+                    continue
                 curves = {}
                 for entry in selection:
                     if entry not in valid_entries:
@@ -1096,14 +1194,14 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                             curves[spin] += values
                 self._plot_interaction(
                     curves,
-                    self.dataset.selection_label(selection),
+                    self.dataset.selection_label(active_selection),
                     self.SUM_SPIN_UP_COLOR,
                     down_color=self.SUM_SPIN_DOWN_COLOR,
                     linewidth=self.SUM_LINEWIDTH,
                     curve_key=("sum", tuple(selection)),
                 )
 
-        if self.show_average_checkbox.isChecked():
+        if self.show_average_checkbox.isChecked() and valid_entries:
             totals, counts = {}, {}
             for entry in valid_entries:
                 for spin, values in self.dataset.interaction_curves(
@@ -1255,16 +1353,17 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self._clear_structure_highlights()
         super().closeEvent(event)
 
-    def _plot_entry(self, entry, color):
+    def _plot_entry(self, entry, color, visible=True):
         curves = self.dataset.interaction_curves(
             entry.bond_key,
             entry.interaction_key,
         )
         label = self._plot_entry_label(entry)
         self._plot_interaction(curves, label, color,
-                               curve_key=("interaction", entry.bond_key, entry.interaction_key))
+                               curve_key=("interaction", entry.bond_key, entry.interaction_key),
+                               visible=visible)
 
-    def _plot_interaction(self, curves, label, color, down_color=None, linewidth=None, curve_key=None):
+    def _plot_interaction(self, curves, label, color, down_color=None, linewidth=None, curve_key=None, visible=True):
         mode = self.spin_combo.currentData()
         visible_spins = {Spin.up, Spin.down} if mode == "both" else {Spin.up if mode == "up" else Spin.down}
         up_color = QtGui.QColor(color)
@@ -1295,7 +1394,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             for plot_widget, items in zip(
                 (self.full_range_plot, self.bounded_plot), plotted_items
             ):
-                item = plot_widget.plot(
+                item = pg.PlotDataItem(
                     np.asarray(curves[spin]),
                     self.dataset.energies,
                     pen=pen,
@@ -1308,7 +1407,11 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                 item.setCurveClickable(True, width=12)
                 item.curve.setCursor(QtCore.Qt.PointingHandCursor)
                 item.sigClicked.connect(self._plot_curve_clicked)
-                self._plotted_curve_items.append(item)
+                if visible:
+                    plot_widget.addItem(item)
+                    self._plotted_curve_items.append(item)
+                else:
+                    item.hide()
                 items[spin] = item
         for legend, items in zip(self.plot_legends, plotted_items):
             if items:
@@ -1324,7 +1427,18 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                     display_label = display_label.replace(f" | {prefix} ↑:", f"<br>{prefix} ↑:")
                     separator = "; " if f"{prefix} ↑:" in legend_label else "<br>"
                     display_label = display_label.replace(f" | {prefix} ↓:", f"{separator}{prefix} ↓:")
-                legend.addItem(SpinPairSample(items), display_label)
+                if curve_key[0] == "interaction":
+                    entry = CohpPlotEntry(curve_key[1], curve_key[2])
+                    box = QtWidgets.QCheckBox()
+                    box.setStyleSheet(self.styleSheet())
+                    box.setChecked(entry.interaction_key in self.selected_by_bond.get(entry.bond_key, []))
+                    box.setToolTip("Select/deselect this interaction and both spin channels")
+                    box.toggled.connect(lambda checked, target=entry: self._legend_interaction_toggled(target, checked))
+                    self.legend_checkboxes.setdefault(entry, []).append(box)
+                    sample = InteractionLegendSample(items, box)
+                else:
+                    sample = SpinPairSample(items)
+                legend.addItem(sample, display_label)
                 sample, legend_text = legend.items[-1]
                 legend_text.cohp_highlighted = False
                 legend_text.setToolTip(legend_label)
@@ -1406,6 +1520,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         return interaction_label + icohp_label
 
     def _reset_plot_overlays(self):
+        self.legend_checkboxes = {}
         self._plotted_curve_items = []
         self._legend_curve_items = []
         self._clear_plot_widget(self.full_range_plot)
