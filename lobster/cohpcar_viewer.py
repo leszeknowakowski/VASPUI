@@ -64,13 +64,17 @@ class SpinPairSample(ItemSample):
     def __init__(self, items):
         super().__init__(next(iter(items.values())))
         self.spin_items = items
-        self.setToolTip("Top line: spin up; bottom line: spin down")
+        self.setToolTip(
+            "Top line: spin up; bottom line: spin down" if len(items) == 2
+            else "Spin up" if Spin.up in items else "Spin down"
+        )
 
     def paint(self, painter, *args):
         for spin, y in ((Spin.up, 6), (Spin.down, 15)):
             if spin in self.spin_items:
                 painter.setPen(self.spin_items[spin].opts["pen"])
-                painter.drawLine(0, y, 20, y)
+                painter.drawLine(0, y if len(self.spin_items) == 2 else 10, 20,
+                                 y if len(self.spin_items) == 2 else 10)
 
 
 class CohpcarDataset:
@@ -566,6 +570,15 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         left_panel = QtWidgets.QWidget()
         left_panel.setObjectName("cohpcarSidePanel")
         left_layout = QtWidgets.QVBoxLayout(left_panel)
+        spin_controls = QtWidgets.QHBoxLayout()
+        spin_controls.addWidget(QtWidgets.QLabel("Spin"))
+        self.spin_combo = QtWidgets.QComboBox()
+        self.spin_combo.addItem("Both", "both")
+        self.spin_combo.addItem("Spin up", "up")
+        self.spin_combo.addItem("Spin down", "down")
+        self.spin_combo.setToolTip("Choose which spin channels to display in both plots")
+        spin_controls.addWidget(self.spin_combo, 1)
+        left_layout.addLayout(spin_controls)
         left_layout.addWidget(QtWidgets.QLabel("Interactions"))
         self.highlight_bonds_checkbox = QtWidgets.QCheckBox("Highlight bonds in 3D")
         self.highlight_bonds_checkbox.setChecked(True)
@@ -658,6 +671,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.open_file_button.clicked.connect(self.open_file)
         self.bond_combo.currentIndexChanged.connect(self._bond_changed)
         self.color_combo.currentIndexChanged.connect(self.redraw_active_plots)
+        self.spin_combo.currentIndexChanged.connect(self.redraw_active_plots)
         self.plot_button.clicked.connect(self.add_selected_to_plots)
         self.show_sum_checkbox.toggled.connect(self.redraw_active_plots)
         self.show_average_checkbox.toggled.connect(self.redraw_active_plots)
@@ -1242,6 +1256,8 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self._plot_interaction(curves, label, color)
 
     def _plot_interaction(self, curves, label, color, down_color=None, linewidth=None):
+        mode = self.spin_combo.currentData()
+        visible_spins = {Spin.up, Spin.down} if mode == "both" else {Spin.up if mode == "up" else Spin.down}
         up_color = QtGui.QColor(color)
         if down_color is None:
             down_color = QtGui.QColor(color)
@@ -1256,7 +1272,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
         plotted_items = [{}, {}]
         for spin, spin_color in spin_specs:
-            if spin not in curves:
+            if spin not in curves or spin not in visible_spins:
                 continue
 
             pen = pg.mkPen(
@@ -1278,14 +1294,20 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
                 items[spin] = item
         for legend, items in zip(self.plot_legends, plotted_items):
             if items:
-                display_label = escape(label)
+                legend_label = " | ".join(
+                    part for part in label.split(" | ")
+                    if not ("ICOHP ↑:" in part and Spin.up not in visible_spins)
+                    and not ("ICOHP ↓:" in part and Spin.down not in visible_spins)
+                )
+                display_label = escape(legend_label)
                 if label.startswith("Sum "):
                     display_label = display_label.replace("; ", ";<br>")
                 for prefix in ("ICOHP", "Sum ICOHP"):
                     display_label = display_label.replace(f" | {prefix} ↑:", f"<br>{prefix} ↑:")
-                    display_label = display_label.replace(f" | {prefix} ↓:", f"; {prefix} ↓:")
+                    separator = "; " if f"{prefix} ↑:" in legend_label else "<br>"
+                    display_label = display_label.replace(f" | {prefix} ↓:", f"{separator}{prefix} ↓:")
                 legend.addItem(SpinPairSample(items), display_label)
-                legend.items[-1][1].setToolTip(label)
+                legend.items[-1][1].setToolTip(legend_label)
 
     def _plot_entry_label(self, entry):
         icohp_label = self.dataset.icohp_label([entry])
@@ -1327,8 +1349,11 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             legend.clear()
             if legend.scene() is not None:
                 legend.scene().removeItem(legend)
+        title = {"both": "Spin ↑ / ↓ (top / bottom)", "up": "Spin up ↑", "down": "Spin down ↓"}[
+            self.spin_combo.currentData()
+        ]
         self.plot_legends = [
-            self._make_legend(plot_widget, (10, 10), "Spin ↑ / ↓ (top / bottom)")
+            self._make_legend(plot_widget, (10, 10), title)
             for plot_widget in (self.full_range_plot, self.bounded_plot)
         ]
 
