@@ -1617,7 +1617,8 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
         self.info_label.setText(
             f"{self.combination_combo.currentText()} of {len(bonds)} interactions: {pairs}      "
             f"Total ICOHP up: {self._format_spin_icohp(total_icohp, Spin.up)}      "
-            f"Total ICOHP down: {self._format_spin_icohp(total_icohp, Spin.down)}"
+            f"Total ICOHP down: {self._format_spin_icohp(total_icohp, Spin.down)}\n"
+            f"Total ICOHP both spins: {self._format_both_spin_icohp(total_icohp)} eV"
         )
 
     def _update_info_label(self, bond_data, bond_metadata):
@@ -1627,7 +1628,8 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
             f"Length: {bond_data['length']:.4f} \u00c5      "
             f"Equivalent bonds: {bond_data['number_of_bonds']}      "
             f"Total ICOHP up: {self._format_spin_icohp(total_icohp, Spin.up)}      "
-            f"Total ICOHP down: {self._format_spin_icohp(total_icohp, Spin.down)}"
+            f"Total ICOHP down: {self._format_spin_icohp(total_icohp, Spin.down)}\n"
+            f"Total ICOHP both spins: {self._format_both_spin_icohp(total_icohp)} eV"
         )
 
     def _update_empty_info_label(self):
@@ -1636,6 +1638,15 @@ class IcohpMatrixViewer(QtWidgets.QWidget):
             return
 
         self.info_label.setText("No ICOHPLIST data loaded")
+
+    @staticmethod
+    def _format_both_spin_icohp(total_icohp):
+        if not isinstance(total_icohp, dict):
+            return "n/a"
+        values = [total_icohp.get(spin) for spin in (Spin.up, Spin.down)]
+        if any(value is None or not np.isfinite(value) for value in values):
+            return "n/a"
+        return f"{sum(values):.4f}"
 
     @staticmethod
     def _format_spin_icohp(total_icohp, spin):
