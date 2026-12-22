@@ -3,6 +3,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from PyQt5 import QtWidgets, QtCore, QtGui
 from PyQt5.QtGui import QCloseEvent
 import numpy as np
@@ -796,9 +797,10 @@ class LobsterModel:
         if exact.exists():
             return str(exact)
 
-        for path in (directory.iterdir() if directory.is_dir() else []):
-            if path.is_file() and path.name.lower() == "doscar.lcfo.lobster":
-                return str(path)
+        for name in ("doscar.lcfo.lobster", "lcfo.doscar.lobster"):
+            for path in (directory.iterdir() if directory.is_dir() else []):
+                if path.is_file() and path.name.lower() == name:
+                    return str(path)
         return str(exact)
 
     @staticmethod
@@ -1020,20 +1022,84 @@ class MODiagramViewModel(QtCore.QObject):
         self.path = None
         self.files = []
         self.cube_manager = None
+        self.image_source = "render"
+        self.saved_images = {}
+        self._saved_image_cache = {}
 
-    def load_file(self, path: str):
-        from pathlib import Path
+    def load_file(self, path: str, image_source=None, parent=None):
         if not Path(path).exists():
-            return
+            return False
+        diagram = LobsterModel.load(path)
+        saved_images, complete = self.find_saved_mo_images(path, diagram)
+        if image_source is None:
+            image_source = self.choose_image_source(parent) if complete else "render"
+        if image_source is None:
+            return False
+        if image_source not in ("saved", "render"):
+            raise ValueError("image_source must be 'saved' or 'render'")
+        if image_source == "saved" and not complete:
+            raise ValueError("Saved JPEG pictures are missing, ambiguous, or unreadable for some MOs/spins")
         self.path = str(path)
-        self.diagram = LobsterModel.load(path)
-        self.data_changed.emit()
+        self.diagram = diagram
+        self.image_source = image_source
+        self.saved_images = saved_images
+        self._saved_image_cache = {}
         self.cube_manager = CubeManager()
-        basename = os.path.basename(path).split("_")[0]
-        self.cube_manager.load_directory(os.path.dirname(path), basename)
-        self.cube_manager.render_all_screenshots()
-        self.save_mo_images()
-        self.files = os.listdir(os.path.dirname(path))
+        if image_source == "render":
+            basename = Path(path).name.split("_")[0]
+            self.cube_manager.load_directory(str(Path(path).parent), basename)
+            self.cube_manager.render_all_screenshots()
+            self.save_mo_images()
+        self.files = os.listdir(Path(path).parent)
+        self.data_changed.emit()
+        return True
+
+    @staticmethod
+    def choose_image_source(parent=None):
+        dialog = QtWidgets.QMessageBox(parent)
+        dialog.setWindowTitle("MO pictures already available")
+        dialog.setText("Saved JPEG pictures are available for every MO and available spin channel.")
+        dialog.setInformativeText("Use the saved pictures, or load cube files and render new screenshots?")
+        saved = dialog.addButton("Use saved pictures", QtWidgets.QMessageBox.AcceptRole)
+        render = dialog.addButton("Load cubes and render", QtWidgets.QMessageBox.ActionRole)
+        dialog.addButton(QtWidgets.QMessageBox.Cancel)
+        dialog.setDefaultButton(saved)
+        dialog.exec_()
+        return "saved" if dialog.clickedButton() is saved else "render" if dialog.clickedButton() is render else None
+
+    @staticmethod
+    def find_saved_mo_images(path, diagram):
+        from lobster.flow_chart import _FlowChartPanel
+
+        images = {}
+        expected = 0
+        for spin, data in (("alpha", diagram.alpha), ("beta", diagram.beta)):
+            for label in data.molecular_orbitals:
+                expected += 1
+                frame = SimpleNamespace(path=str(path), mo_label=label, dos_orbital_label=label, spin=spin)
+                image = _FlowChartPanel.find_matching_file(frame, (".jpg", ".jpeg"))
+                if image is not None and QtGui.QImageReader(str(image)).canRead():
+                    images[(spin, label)] = image
+        # A spin-ambiguous picture must not stand in for two different MOs.
+        complete = expected > 0 and len(images) == expected and len(set(images.values())) == expected
+        return images, complete
+
+    def mo_screenshot(self, label):
+        if self.image_source == "saved":
+            path = self.saved_images.get((self.spin, label))
+            if path is None:
+                return None
+            if path not in self._saved_image_cache:
+                image = QtGui.QImage(str(path)).convertToFormat(QtGui.QImage.Format_RGB888)
+                if image.isNull():
+                    return None
+                bits = image.bits()
+                bits.setsize(image.byteCount())
+                pixels = np.frombuffer(bits, np.uint8).reshape(image.height(), image.bytesPerLine())
+                self._saved_image_cache[path] = pixels[:, :image.width() * 3].reshape(image.height(), image.width(), 3).copy()
+            return self._saved_image_cache[path]
+        cube_name = self.get_cube_for_mo(label)
+        return self.cube_manager.screenshots.get(cube_name) if self.cube_manager is not None else None
 
     @staticmethod
     def is_mo_diagram_file(path: Path) -> bool:
@@ -1261,6 +1327,7 @@ class MODiagramView(QtWidgets.QMainWindow):
         self._build_toolbar()
 
         self.vm.data_changed.connect(self.first_render)
+        self.first_render()
 
     def _build_toolbar(self):
         tb = QtWidgets.QToolBar()
@@ -1284,13 +1351,22 @@ class MODiagramView(QtWidgets.QMainWindow):
         track_ao_btn = QtWidgets.QPushButton("Track AO")
         track_ao_btn.clicked.connect(self.track_atomic_orbitals)
         tb.addWidget(track_ao_btn)
+        modos_button = QtWidgets.QPushButton("MODOS Viewer")
+        modos_button.clicked.connect(self.open_modos_viewer)
+        tb.addWidget(modos_button)
+
+    def open_modos_viewer(self):
+        from lobster.modos_viewer import MODOSViewer
+        directory = str(Path(self.vm.path).parent) if self.vm.path else os.getcwd()
+        self.modos_window = MODOSViewer(directory=directory, parent=self)
+        self.modos_window.show()
 
     def open_file(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open", os.getcwd()
         )
         if path:
-            self.vm.load_file(path)
+            self.vm.load_file(path, parent=self)
 
     def track_atomic_orbitals(self):
         if not self.vm.diagram:
@@ -1449,17 +1525,12 @@ class MODiagramView(QtWidgets.QMainWindow):
         # show screenshot
         spin_data = self.vm.active()
         mo_label = spin_data.molecular_orbitals[mo_index]
-        cube_name = self.vm.get_cube_for_mo(mo_label)
-
-        if cube_name:
-            shot = self.vm.cube_manager.screenshots.get(cube_name)
-            if shot is not None:
-                self.hover_img.setImage(shot, axes={'x': 1, 'y': 0, 'c': 2})
-
-                # position near cursor / window
-                cursor_pos = QtGui.QCursor.pos()
-                self.hover_window.move(cursor_pos + QtCore.QPoint(20, 20))
-                self.hover_window.show()
+        shot = self.vm.mo_screenshot(mo_label)
+        if shot is not None:
+            self.hover_img.setImage(shot, axes={'x': 1, 'y': 0, 'c': 2})
+            cursor_pos = QtGui.QCursor.pos()
+            self.hover_window.move(cursor_pos + QtCore.QPoint(20, 20))
+            self.hover_window.show()
 
     def on_mouse_clicked(self, evt):
         self.hover_window.hide()
@@ -1778,7 +1849,24 @@ class MODialog(QtWidgets.QDialog):
         table.resizeColumnsToContents()
         layout.addWidget(table, 1)
 
-        # right: 3d view
+        self.pv_widget = None
+        self.preview_image = None
+        self.preview_pixmap = None
+        if self.vm.image_source == "saved":
+            self.preview_image = QtWidgets.QLabel()
+            self.preview_image.setAlignment(QtCore.Qt.AlignCenter)
+            self.preview_image.setMinimumSize(250, 250)
+            self.preview_image.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding)
+            shot = self.vm.mo_screenshot(self.mo_label)
+            if shot is not None:
+                self.preview_pixmap = QtGui.QPixmap.fromImage(self.vm.qimage_from_array(shot))
+            else:
+                self.preview_image.setText("Saved MO picture is unavailable")
+            layout.addWidget(self.preview_image, 2)
+            self._resize_saved_preview()
+            return
+
+        # right: interactive 3D view, only when cube loading was chosen
         self.pv_widget = QtInteractor()
         self.pv_widget.disable_anti_aliasing()
         self.pv_widget.enable_depth_peeling(number_of_peels=8, occlusion_ratio=0.0)
@@ -1793,8 +1881,19 @@ class MODialog(QtWidgets.QDialog):
             self.vm.cube_manager.add_to_plotter(cube, self.pv_widget)
 
     def closeEvent(self, QCloseEvent):
-        self.pv_widget.Finalize()
+        if self.pv_widget is not None:
+            self.pv_widget.Finalize()
         super().closeEvent(QCloseEvent)
+
+    def _resize_saved_preview(self):
+        if self.preview_image is not None and self.preview_pixmap is not None:
+            self.preview_image.setPixmap(self.preview_pixmap.scaled(
+                self.preview_image.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "preview_image"):
+            self._resize_saved_preview()
 
 
 def main():

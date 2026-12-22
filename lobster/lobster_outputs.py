@@ -797,6 +797,7 @@ class Doscar:
             raise ValueError("There is something wrong with the DOSCAR. Can't extract spin polarization.")
 
         energies = doshere[:, 0]
+        is_lcfo = self._is_lcfo or "LCFO" in str(doscar).upper()
         if not self._is_spin_polarized:
             tdensities[Spin.up] = doshere[:, 1]
             itdensities[Spin.up] = doshere[:, 2]
@@ -808,7 +809,7 @@ class Doscar:
                 _, ncol = data.shape
 
                 for orb_num, j in enumerate(range(1, ncol)):
-                    orb = orbitals[atom + 1][orb_num]
+                    orb = orbitals[atom + 1][orb_num + int(is_lcfo)]
                     pdos[orb][spin] = data[:, j]
                 pdoss.append(pdos)
         else:
@@ -821,7 +822,7 @@ class Doscar:
                 pdos = defaultdict(dict)
                 data = dos[atom + 1]
                 _, ncol = data.shape
-                if "LCFO" in doscar:
+                if is_lcfo:
                     orb_num = 1
                 else:
                     orb_num = 0
@@ -841,6 +842,11 @@ class Doscar:
         self._itdensities = itdensities
         final_struct = self._final_structure
 
+        # DOS arrays and fragment labels are usable without an atomic structure.
+        if final_struct is None:
+            self._completedos = None
+            return
+
         # for DOCAR.LCFO.lobster, pdos is different than for non-LCFO DOSCAR so we need to handle it differently
         # for now we just set pdos_dict to be empty if LCFO is in the filename
         # Todo: handle LCFO pdos properly in future when we have complete set of orbitals
@@ -852,8 +858,8 @@ class Doscar:
         self._completedos = LobsterCompleteDos(final_struct, self._tdos, pdoss_dict)
 
     @property
-    def completedos(self) -> LobsterCompleteDos:
-        """LobsterCompleteDos."""
+    def completedos(self) -> LobsterCompleteDos | None:
+        """LobsterCompleteDos, or None when no structure was supplied."""
         return self._completedos
 
     @property

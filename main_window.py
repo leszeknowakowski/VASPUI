@@ -252,6 +252,8 @@ class MainWindow(QMainWindow):
 
         mo_action = QAction("MO Diagram", self)
         mo_action.triggered.connect(self.open_mo_diagram)
+        modos_action = QAction("MODOS Viewer", self)
+        modos_action.triggered.connect(self.open_modos_viewer)
 
         lcfo_doscar_action = QAction("LCFO Doscar", self)
         lcfo_doscar_action.triggered.connect(self.open_lcfo_doscar)
@@ -266,6 +268,7 @@ class MainWindow(QMainWindow):
         cohpcar_action.triggered.connect(self.open_cohpcar_viewer)
 
         lobster_menu.addAction(mo_action)
+        lobster_menu.addAction(modos_action)
         lobster_menu.addAction(lcfo_doscar_action)
         lobster_menu.addAction(flow_chart_action)
         lobster_menu.addAction(icohp_matrix_action)
@@ -277,12 +280,14 @@ class MainWindow(QMainWindow):
         vm = MODiagramViewModel()
         self.mo_diagram_window = MODiagramView(vm)
 
+        mo_file = None
         if self.dir:
             for file in os.listdir(self.dir):
                 if "MO_Diagram" in file:
                     mo_file = os.path.join(self.dir, file)
 
-        self.mo_diagram_window.vm.load_file(mo_file)
+        if mo_file is not None:
+            self.mo_diagram_window.vm.load_file(mo_file, parent=self)
         self.mo_diagram_window.show()
         self.mo_diagram_window.raise_()
         self.mo_diagram_window.activateWindow()
@@ -297,6 +302,13 @@ class MainWindow(QMainWindow):
             self.lcfo_dos_window.load_file(file)
         self.lcfo_dos_window.resize(1200, 800)
         self.lcfo_dos_window.show()
+
+    def open_modos_viewer(self):
+        from lobster.modos_viewer import MODOSViewer
+        self.modos_window = MODOSViewer(directory=self.dir, parent=self)
+        self.modos_window.show()
+        self.modos_window.raise_()
+        self.modos_window.activateWindow()
 
     def open_flow_chart(self):
         from lobster.flow_chart import FlowChart
