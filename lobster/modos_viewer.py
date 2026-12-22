@@ -193,6 +193,20 @@ class MODOSViewer(QtWidgets.QMainWindow):
         if self.panels:
             energies = self.dataset.doscar.energies
             self.panels[0].plot.setYRange(float(np.min(energies)), float(np.max(energies)), padding=0)
+            x_min, x_max = 0.0, 0.0
+            for orbital in orbitals:
+                values = np.asarray(orbital.frame.dos_values, dtype=float)
+                values = values[np.isfinite(values)]
+                if orbital.frame.spin == "beta":
+                    values = -values
+                if values.size:
+                    x_min = min(x_min, float(np.min(values)))
+                    x_max = max(x_max, float(np.max(values)))
+            if x_min == x_max:
+                x_min = -1.0 if "beta" in spins else 0.0
+                x_max = 1.0 if "alpha" in spins else 0.0
+            for panel in self.panels:
+                panel.plot.setXRange(x_min, x_max, padding=0.05)
         missing = sum(orbital.image_path is None for orbital in orbitals)
         message = f"{len(orbitals)} MO DOS graph(s) · saved pictures below each graph"
         if missing:
