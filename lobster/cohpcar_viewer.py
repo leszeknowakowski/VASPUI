@@ -58,6 +58,13 @@ class CohpPlotEntry:
     interaction_key: str
 
 
+class MajorTicksAxis(pg.AxisItem):
+    """Keep automatically spaced major ticks without minor tick levels."""
+
+    def tickValues(self, minVal, maxVal, size):
+        return super().tickValues(minVal, maxVal, size)[:1]
+
+
 class SpinPairSample(ItemSample):
     """Show the two spin pens beside a single interaction label."""
 
@@ -670,7 +677,10 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
 
         self.plot_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.full_range_plot = pg.PlotWidget(background=self.PLOT_BACKGROUND)
-        self.bounded_plot = pg.PlotWidget(background=self.PLOT_BACKGROUND)
+        self.bounded_plot = pg.PlotWidget(
+            background=self.PLOT_BACKGROUND,
+            axisItems={name: MajorTicksAxis(orientation=name) for name in ("bottom", "left")},
+        )
         self.plot_splitter.addWidget(self.full_range_plot)
         self.plot_splitter.addWidget(self.bounded_plot)
         self.plot_splitter.setStretchFactor(0, 2)
@@ -721,7 +731,7 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
             plot_item.setTitle(title, color=self.AXIS_COLOR)
             plot_item.setLabel("bottom", "COHP")
             plot_item.setLabel("left", "Energy", units="eV")
-            plot_item.showGrid(x=True, y=True, alpha=0.25)
+            plot_item.showGrid(x=False, y=False)
 
             for axis_name in ("bottom", "left"):
                 axis = plot_item.getAxis(axis_name)
