@@ -659,7 +659,12 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         left_layout.addWidget(interaction_scroll)
         self.export_pdf_button = QtWidgets.QPushButton("Export PDF")
         self.export_pdf_button.setToolTip("Export the bounded plot, including curves and legend")
-        left_layout.addWidget(self.export_pdf_button)
+        self.copy_svg_button = QtWidgets.QPushButton("Copy SVG")
+        self.copy_svg_button.setToolTip("Copy the bounded plot as SVG and text, without backgrounds or grid")
+        export_controls = QtWidgets.QHBoxLayout()
+        export_controls.addWidget(self.export_pdf_button)
+        export_controls.addWidget(self.copy_svg_button)
+        left_layout.addLayout(export_controls)
         self.integration_layout = left_layout
         splitter.addWidget(left_panel)
 
@@ -748,6 +753,28 @@ class CohpcarPlotWindow(QtWidgets.QMainWindow):
         self.clear_selection_button.clicked.connect(self.clear_selection)
         self.clear_button.clicked.connect(self.clear_plots)
         self.export_pdf_button.clicked.connect(lambda: self.export_to_pdf())
+        self.copy_svg_button.clicked.connect(lambda: self.copy_plot_svg())
+
+    def copy_plot_svg(self, plot_widget=None):
+        """Copy a transparent SVG and its UTF-8 text for clipboard forwarding."""
+        plot_widget = self.bounded_plot if plot_widget is None else plot_widget
+        if not plot_widget.listDataItems():
+            self.info_label.setText("Add plots before copying SVG")
+            return None
+        try:
+            from pyqtgraph.exporters import SVGExporter
+
+            with self._pdf_export_style(plot_widget):
+                svg_data = SVGExporter(plot_widget.getPlotItem()).export(toBytes=True)
+            mime = QtCore.QMimeData()
+            mime.setData("image/svg+xml", QtCore.QByteArray(svg_data))
+            mime.setText(svg_data.decode("utf-8"))
+            QtWidgets.QApplication.clipboard().setMimeData(mime)
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(self, "SVG copy failed", str(error))
+            return None
+        self.info_label.setText("Copied SVG to clipboard")
+        return svg_data
 
     def export_to_pdf(self, plot_widget=None, filename=None):
         """Export the current plot with the same vector PDF backend as LCFO DOS."""
